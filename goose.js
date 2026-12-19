@@ -2,14 +2,14 @@ importEssentials();
 {
 const STAGE = typeof __STAGE__ === "undefined" ? 3 : __STAGE__; // 1 hooks, 2 + Java file IO, 3 + menu UI
 // CB_SKIP: comma list of hook groups to skip, for crash bisecting (loot,worldplan,enemyplan,compguard,boost,variant,raritysprite,trace}, aka, larping as crash log
-globalThis.CB_OPTS = { cxaThrowHook: false, traceHooks: true };
+globalThis.CB_OPTS = { cxaThrowHook: false, traceHooks: false };
+// how the Java bridge makes a new class ready: "static" (GetStaticFieldID probe), "instance" (GetFieldID probe), "skip". Array classes never get a probe (it crashes ART)
+globalThis.__CB_CLASS_INIT = "static";
 const OVERRIDES_FILE = "mod-overrides.json";
 const SPRITE_DIR = "/sdcard/Pictures";
 const BRIDGE_TIMEOUT_MS = 8000;
 
-let __javaLogged = false;
 function jv(fn) {
-    if (!__javaLogged) { __javaLogged = true; __rawLog("[java] first use from the shim: " + String(new Error().stack).split("\n").slice(1, 4).join(" | ")); }
     let out, err = null;
     Java.performNow(() => { try { out = fn(); } catch (e) { err = e; } });
     if (err) throw err;
@@ -252,8 +252,6 @@ if (globalThis.CB_OPTS.traceHooks) {
         };
     }
 }
-const __startMs = Date.now();
-setInterval(() => __rawLog(`[hb] stage ${STAGE} alive ${Math.round((Date.now() - __startMs) / 1000)}s`), 10000);
 __rawLog(`[+] corebound script loaded, stage ${STAGE}, __engine__ ${__ENGINE__.version}`);
 
 globalThis.__coreboundBridgeEvent = function (name, payload) {
@@ -301,6 +299,9 @@ Java.perform(function () {
     const SpannableStringClass = Java.use("android.text.SpannableString");
     const ClickableSpanClass = Java.use("android.text.style.ClickableSpan");
     const LinkMovementMethodClass = Java.use("android.text.method.LinkMovementMethod");
+    ["android.app.Activity", "android.content.res.Resources", "android.util.DisplayMetrics", "android.os.Handler", "android.os.Looper", "java.lang.Runnable", "android.widget.FrameLayout", "android.widget.PopupWindow", "android.widget.TextView$BufferType", "android.view.View$OnClickListener", "android.view.View$OnTouchListener", "android.widget.CompoundButton$OnCheckedChangeListener", "java.io.BufferedReader", "java.io.InputStreamReader"].forEach(function (n) {
+        try { Java.use(n); } catch (e) {}
+    });
     Java.scheduleOnMainThread(function () {
         const context = UnityPlayer.currentActivity.value;
         if (!context) {
@@ -383,7 +384,7 @@ Java.perform(function () {
                 methods: {
                     onClick: function (v) {
                         try { v.requestFocus(); } catch (e) {}
-                        try { v.setCursorVisible(true); } catch (e) {} // not every view that gets this listener is an EditText
+                        try { v.setCursorVisible(true); } catch (e) {}
                         try {
                             const imm = Java.cast(
                                 context.getSystemService(Context.INPUT_METHOD_SERVICE.value),
@@ -2214,7 +2215,7 @@ Java.perform(function () {
         const __setup = __tl - __ps;
         function stg(name) { const n = Date.now(); __prof.push([n - __tl, buildStage]); __tl = n; return name; }
         function profReport() {}
-        const DEV_UI = false; // flip to true for the diagnostics / raw / sniffer / tracer controls
+        const DEV_UI = false;
         try {
             buildStage = stg("remove previous menu");
             const previous = globalThis.__coreboundMenu;
@@ -4746,6 +4747,7 @@ function hideUi() {
         }
     });`);
 }
+globalThis.__coreboundToggleMenu = function () { if (globalThis.__coreboundMenu) hideUi(); else showUi(); };
 function loadOverrides() {
     try {
         return JSON.parse(fs.readFileSync(OVERRIDES_FILE, "utf8"));
@@ -9109,10 +9111,7 @@ Il2Cpp.perform(() => {
             return { ok: false, error: String(err) };
         }
     }
-    // Gilded boost. UnlockManager.boostLevels[w] = selected level, completedBoostLevels[w] = highest unlocked (static byte[], world 0..6).
-    // Option i of world w has rarity w + i, so Gilded (7) is level 7 - w; level 7 everywhere overflows eev() (IndexOutOfRange), cuz why the fuck not.
-    // BoostMenuManager.coc() builds slot i only if i <= highestCompletedWorld - selectedWorld, so Gilded needs highestCompletedWorld >= 7.
-    // Selecting a slot = coe(level) -> eeu(selectedWorld, level), byte write, coc is void.
+    // Gilded boost. UnlockManager.boostLevels[w] = selected level, completedBoostLevels[w] = highest unlocked (static byte[], world 0..6). option i of world w has rarity w + i, so Gilded (7) is level 7 - w; level 7 everywhere overflows eev() (IndexOutOfRange), cuz why the fuck not. BoostMenuManager.coc() builds slot i only if i <= highestCompletedWorld - selectedWorld, so Gilded needs highestCompletedWorld >= 7. Selecting a slot = coe(level) -> eeu(selectedWorld, level), byte write, coc is void.
     const GILDED = {
         rarity: 7,
         maxWorld: 6,
@@ -9120,7 +9119,7 @@ Il2Cpp.perform(() => {
         button: { enabled: false, installed: false, hookError: null, frame: 0, forced: 0, errLogged: 0 },
         lastBoost: null
     };
-    const GILDED_MENU_BUILD_METHOD = "coc"; // newdump.cs 2026-11: BoostMenuManager.coc() RVA 0x353d238
+    const GILDED_MENU_BUILD_METHOD = "coc"; // dump.cs BoostMenuManager.coc() RVA 0x353d238
     const GILDED_PLAYMENU_REFRESH = ["dcy", "ddb"];
     const GILDED_MENU_CLOSE_METHOD = "cod";
     const GILDED_WORLD_NAMES = { scrapyard: 0, quarry: 1, city: 2, drains: 3, hollow: 4, workshop: 5, chasm: 6 };
@@ -9185,8 +9184,7 @@ Il2Cpp.perform(() => {
         };
     }
 
-    // Hooking coe is NOT safe (a managed exception through a hooked frame kills this fuckass game).
-    // watch boostLevels for the selected world reaching Gilded, then if the modal is still open run coe's tail steps (each in its own try/catch) and close it.
+    // Hooking coe is NOT safe (a managed exception through a hooked frame kills this fuckass game). watch boostLevels for the selected world reaching Gilded, then if the modal is still open run coe's tail steps (each in its own try/catch) and close it.
     function gildedWatchTick() {
         try {
             const o = GILDED.menu.openInfo;
@@ -9267,8 +9265,7 @@ Il2Cpp.perform(() => {
         }).catch((e) => console.log("[gilded-button] panel refresh failed: " + e));
     }
 
-    // Inferior boosts: WorldGenerator.currentBoostLevel (static byte +0x59) is read by 10 sites with ldrb, so a stored 255 means +255. Flipping bit 23 of each turns it into ldrsb.
-    // eev is REPLAAAACED by grv(w) + signed(level) clamped 0..7, not added. fyv gets negative levels clamped to 0 on entry. Valid level: -w .. 7-w. Fully reverted on disable.
+    // Inferior boosts: WorldGenerator.currentBoostLevel (static byte +0x59) is read by 10 sites with ldrb, so a stored 255 means +255. Flipping bit 23 of each turns it into ldrsb. eev is REPLAAAACED by grv(w) + signed(level) clamped 0..7, not added. fyv gets negative levels clamped to 0 on entry. Valid level: -w .. 7-w. Fully reverted on disable.
     const INFERIOR = {
         enabled: false, patched: [], eevAddr: null, fyvListener: null, eesListener: null, fzaListener: null, fzaRebased: 0, lastSet: null, error: null,
         siteRvas: [0x3412184, 0x34125dc, 0x342651c, 0x34277fc, 0x3428d2c, 0x3469584, 0x346b554, 0x3470acc, 0x3470b3c, 0x349b4d8],
@@ -9334,8 +9331,7 @@ Il2Cpp.perform(() => {
             INFERIOR.eesListener = Interceptor.attach(eesM.virtualAddress, {
                 onLeave(ret) { const v = ret.toInt32() & 0xff; if (v >= 0x80) ret.replace(ptr("0x" + ((v - 256) >>> 0).toString(16))); }
             });
-            // Loot rows: EnemyObject.fza(world, diff) builds lootTables[0..diff]; diff < 0 leaves NO rows and the loot roll throws (immortal ass enemy).
-            // For diff < 0 rebuild relative to ux.nyd: world = nyd, diff = 0.
+            // Loot rows: EnemyObject.fza(world, diff) builds lootTables[0..diff]; diff < 0 leaves NO rows and the loot roll throws (immortal ass enemy). for diff < 0 rebuild relative to ux.nyd: world = nyd, diff = 0.
             const fzaM = Main.class("EnemyObject").method("fza", 2);
             const nydField = Main.class("ux").field("nyd");
             INFERIOR.fzaListener = Interceptor.attach(fzaM.virtualAddress, {
@@ -9375,7 +9371,7 @@ Il2Cpp.perform(() => {
         try { if (INFERIOR.fzaListener) INFERIOR.fzaListener.detach(); } catch (e) {}
         INFERIOR.fzaListener = null;
         INFERIOR.enabled = false;
-        // an unpatched game reads a stored 255 as +255: reset negatives to the world default
+        // an unpatched game reads a stored 255 as +255: rñeset negatives to the world default
         let reset = [];
         try {
             const bl = Main.class("UnlockManager").field("boostLevels").value;
@@ -9626,7 +9622,7 @@ Il2Cpp.perform(() => {
                       if (__structy(orig.returnType)) __why = "returns struct " + orig.returnType.name;
                       else { const __p = orig.parameters.find((p) => __structy(p.type)); if (__p) __why = "takes struct " + __p.type.name; }
                     } catch (e) {}
-                    if (__why) { console.log(`[boost-tier-guard] fo.${name} NOT wrapped (${__why}): by-value structs through a __ENGINE__ NativeCallback are what crashes the game`); continue; }
+                    if (__why) continue;
                                         orig.implementation = function (...args) {
                         try {
                             return orig.invoke(...args);
@@ -13443,8 +13439,7 @@ void probeRestore (GumInvocationContext * ic)
         }
         return { floats: out, channels: fmt.ch, hz: fmt.hz };
     }
-    // AudioClip native layout (Unity 6000.3.22f1; native = u64 at managed+0x10): +0x28 freq, +0x2c channels, +0x38 length, +0x50 inline resource name, +0x78 offset, +0x80 size, the data is an FSB5 bank.
-    // Fields are range-checked and the bytes must start with FSB5, so a changed layout errors instead of returning shit.
+    // AudioClip native layout (Unity 6000.3.22f1; native = u64 at managed+0x10): +0x28 freq, +0x2c channels, +0x38 length, +0x50 inline resource name, +0x78 offset, +0x80 size, the data is an FSB5 bank. fields are range-checked and the bytes must start with FSB5, so a changed layout errors instead of returning shit.
     const u64 = (a) => a.readU32() + a.add(4).readU32() * 4294967296;
     function asciiAt(p, max) {
         for (const n of [max, 32, 24, 16]) {
@@ -13529,8 +13524,7 @@ void probeRestore (GumInvocationContext * ic)
         try { Object.assign(info, audioNativeInfo(clip)); info.samples = Math.round(info.length * info.frequency); } catch (e) { info.error = String(e.message || e); }
         return info;
     }
-    // The game's own FMOD decodes the FSB5 to PCM. Offsts are libunity's for build-id 5b854a108ea32aa0 (Unity 6000.3.22f1); build-id and the firs t 32 bytes of each function are checked, because if we dont, this is a s useful as shit
-    // on mismatch EXPORT writes the raw .fsb (tools/fsb2wav.py).
+    // The game's own FMOD decodes the FSB5 to PCM. Offsts are libunity's for build-id 5b854a108ea32aa0 (Unity 6000.3.22f1); build-id and the firs t 32 bytes of each function are checked, because if we dont, this is a s useful as shit. on mismatch EXPORT writes the raw .fsb (tools/fsb2wav.py).
     const FMOD_BUILD = "5b854a108ea32aa0";
     const FMOD_FN = {
         createSound: [0x1134b88, "ff0301d1f65701a9f60301aae1230091f44f02a9fd7b03a9fdc30091f30304aa", "int", ["pointer", "pointer", "int", "pointer", "pointer"]],
@@ -13646,8 +13640,7 @@ void probeRestore (GumInvocationContext * ic)
         } });
         IMPORT_HOOKED = true;
     }
-    // SoundManager cache: head sm+0x20  (sentinel) / +0x28 (first node), node+8 next, node+0x10 instance; instance +0x98 StreamedResource, +0x38 mode, +0x84 flags, +0x90 (bit 0 = not shareable), +0xc refcount, checks 9out
-    // cache entry: +0x70 loaded bank, +0x78 sub-sound (the real audio). yes.
+    // SoundManager cache: head sm+0x20  (sentinel) / +0x28 (first node), node+8 next, node+0x10 instance; instance +0x98 StreamedResource, +0x38 mode, +0x84 flags, +0x90 (bit 0 = not shareable), +0xc refcount, checks 9out cache entry: +0x70 loaded bank, +0x78 sub-sound (the real audio). yes.
     function soundCheck(F, inst) {
         const r = {}, out = Memory.alloc(16);
         try { for (const off of [0x70, 0x78]) { const snd = inst.add(off).readPointer(), k = "+0x" + off.toString(16); if (snd.isNull()) { r[k] = null; continue; } out.writeU32(0); const rc = F.getLength(snd, out, 2); r[k] = rc === 0 ? out.readU32() + " samples" : "FMOD_RESULT " + rc; } } catch (e) { r.error = String(e.message || e); }
@@ -20005,5 +19998,114 @@ void probeRestore (GumInvocationContext * ic)
         if (lag > 1500) console.log("[lag] JS thread was blocked for ~" + lag + " ms (ended t=" + now + ")");
         lagLast = now;
     }, 1000);
+    (function gusTile() {
+        const GUS = ["......K..", ".....KWK.", ".....KWOK", ".K...KWK.", "KWKKKWWK.", "KWWWWWCK.", ".KCCCCCK.", "..KKKKK..", ".....O...", ".....OO.."];
+        const GRID = 12, SCALE = 12, PX = GRID * SCALE;
+        const keep = [];
+        let lastMgr = null, busy = false, errs = 0;
+        const glog = (t) => console.log("[gus] " + t);
+        function findClass(name) {
+            for (const a of Il2Cpp.domain.assemblies) { try { return a.image.class(name); } catch (e) {} }
+            throw new Error("class not found: " + name);
+        }
+        function gusPixels() {
+            const out = new Uint8Array(PX * PX * 4);
+            const ox = (GRID - 9) >> 1, oy = (GRID - 10) >> 1;
+            for (let r = 0; r < 10; r++) for (let c = 0; c < 9; c++) {
+                if ("KWO".indexOf(GUS[r][c]) < 0) continue;
+                for (let dy = 0; dy < SCALE; dy++) for (let dx = 0; dx < SCALE; dx++) {
+                    const x = (ox + c) * SCALE + dx, y = PX - 1 - ((oy + r) * SCALE + dy), i = (y * PX + x) * 4;
+                    out[i] = out[i + 1] = out[i + 2] = out[i + 3] = 255;
+                }
+            }
+            return out;
+        }
+        function build() {
+            const OMM = Main.class("OptionsMenuManager");
+            const mgr = OMM.field("instance").value;
+            if (mgr.isNull()) return "wait";
+            if (lastMgr && mgr.handle.equals(lastMgr)) return "done";
+            const src = mgr.field("socialsButton").value;
+            if (src.isNull()) return "wait";
+            lastMgr = mgr.handle;
+            const GO = findClass("UnityEngine.GameObject"), OBJ = findClass("UnityEngine.Object");
+            const BTN = findClass("UnityEngine.UI.Button"), IMG = findClass("UnityEngine.UI.Image"), TMP = findClass("TMPro.TextMeshProUGUI");
+            const getOne = GO.methods.find((m) => m.name === "GetComponent" && m.parameterCount === 1 && !m.isGeneric && m.parameters[0].type.name === "System.Type");
+            if (!getOne) throw new Error("GameObject.GetComponent(Type) not found");
+            const instances = OBJ.methods.filter((m) => m.name === "Instantiate");
+            const sig = (m) => m.parameters.map((p) => p.type.name).join(",") + (m.isGeneric ? " <T>" : "");
+            const instance = (n, types) => instances.find((m) => !m.isGeneric && m.parameterCount === n && types.every((t, i) => m.parameters[i].type.name === t));
+            const cloneUnder = (go, parent) => {
+                const two = instance(2, ["UnityEngine.Object", "UnityEngine.Transform"]);
+                if (two) return two.invoke(go, parent);
+                const three = instance(3, ["UnityEngine.Object", "UnityEngine.Transform", "System.Boolean"]);
+                if (three) return three.invoke(go, parent, false);
+                const one = instance(1, ["UnityEngine.Object"]);
+                if (!one) throw new Error("no usable Instantiate: " + instances.map(sig).join("; "));
+                const copy = one.invoke(go);
+                copy.method("get_transform").invoke().method("SetParent", 2).invoke(parent, false);
+                return copy;
+            };
+            const srcGo = src.method("get_gameObject").invoke();
+            const parent = srcGo.method("get_transform").invoke().method("get_parent").invoke();
+            const rect = (tr) => { try { const p = tr.method("get_anchoredPosition").invoke(), s = tr.method("get_sizeDelta").invoke(); return Math.round(p.field("x").value) + "," + Math.round(p.field("y").value) + " " + Math.round(s.field("x").value) + "x" + Math.round(s.field("y").value); } catch (e) { return "?"; } };
+            const goName = (g) => { try { return String(g.method("get_name").invoke().content); } catch (e) { return "?"; } };
+            const parentGo = parent.method("get_gameObject").invoke();
+            let layout = null;
+            try { const lg = getOne.bind(parentGo).invoke(findClass("UnityEngine.UI.LayoutGroup").type.object); if (!lg.isNull()) layout = lg.class.name; } catch (e) {}
+            glog("settings tab parent " + goName(parentGo) + " layout=" + (layout || "none") + " rect " + rect(parent));
+            for (let i = 0, n = parent.method("get_childCount").invoke(); i < n; i++) { const ch = parent.method("GetChild", 1).invoke(i); glog("  child " + goName(ch.method("get_gameObject").invoke()) + " " + rect(ch)); }
+            const clone = cloneUnder(srcGo, parent);
+            try {
+                clone.method("set_name", 1).invoke(Il2Cpp.string("GoosePatchTile"));
+                const all = (cls) => {
+                    const out = [], visit = (tr) => {
+                        const found = getOne.bind(tr.method("get_gameObject").invoke()).invoke(cls.type.object);
+                        if (!found.isNull()) out.push(found);
+                        for (let i = 0, n = tr.method("get_childCount").invoke(); i < n; i++) visit(tr.method("GetChild", 1).invoke(i));
+                    };
+                    visit(clone.method("get_transform").invoke());
+                    return out;
+                };
+                const btn = all(BTN)[0];
+                const ev = btn.method("get_onClick").invoke();
+                ev.method("RemoveAllListeners").invoke();
+                try { for (let i = 0, n = ev.method("GetPersistentEventCount").invoke(); i < n; i++) ev.method("SetPersistentListenerState", 2).invoke(i, 0); } catch (e) {}
+                const del = Il2Cpp.delegate(findClass("UnityEngine.Events.UnityAction"), () => {
+                    setImmediate(() => { try { if (globalThis.__coreboundToggleMenu) globalThis.__coreboundToggleMenu(); } catch (e) { glog("menu toggle failed: " + e); } });
+                });
+                keep.push(del);
+                ev.method("AddListener", 1).invoke(del);
+                for (const t of all(TMP)) t.method("set_text", 1).invoke(Il2Cpp.string("Goose"));
+                const sprite = buildSpriteFromRgba(PX, PX, gusPixels(), 100, { x: 0.5, y: 0.5 });
+                try { sprite.method("get_texture").invoke().method("set_filterMode", 1).invoke(0); } catch (e) {}
+                let painted = null;
+                for (const im of all(IMG)) {
+                    const g = im.method("get_gameObject").invoke();
+                    if (g.handle.equals(clone.handle)) continue;
+                    im.method("set_sprite", 1).invoke(sprite);
+                    painted = goName(g);
+                    break;
+                }
+                if (!painted) glog("no icon image found in the cloned tile, label and click only");
+                if (!layout) {
+                    const pos = (b) => b.method("get_gameObject").invoke().method("get_transform").invoke().method("get_anchoredPosition").invoke();
+                    const a = pos(mgr.field("changelogButton").value), b = pos(mgr.field("settingsButton").value);
+                    const tr = clone.method("get_transform").invoke();
+                    tr.method("set_anchoredPosition", 1).invoke(makeVector2(a.field("x").value + (a.field("x").value - b.field("x").value), a.field("y").value + (a.field("y").value - b.field("y").value)));
+                }
+                glog("tile added (icon on " + (painted || "none") + ")");
+            } catch (e) {
+                try { OBJ.methods.find((m) => m.name === "Destroy" && m.parameterCount === 1).invoke(clone); } catch (e2) {}
+                throw e;
+            }
+            return "built";
+        }
+        setInterval(() => {
+            if (busy) return;
+            busy = true;
+            runOnMainThread(build, 8000).then(() => {}, (e) => { if (String(e).indexOf("mainThreadDispatch") < 0 && errs++ < 3) glog("tile build failed: " + e); }).then(() => { busy = false; });
+        }, 2500);
+    })();
     try { globalThis.__coreboundAgentReady(); } catch (e) { console.log("[-] ready hook failed: " + e); }
 });
