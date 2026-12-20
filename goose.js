@@ -1,9 +1,7 @@
 importEssentials();
 {
-const STAGE = typeof __STAGE__ === "undefined" ? 3 : __STAGE__; // 1 hooks, 2 + Java file IO, 3 + menu UI
-// CB_SKIP: comma list of hook groups to skip, for crash bisecting (loot,worldplan,enemyplan,compguard,boost,variant,raritysprite,trace}, aka, larping as crash log
+const STAGE = typeof __STAGE__ === "undefined" ? 3 : __STAGE__;
 globalThis.CB_OPTS = { cxaThrowHook: false, traceHooks: false };
-// how the Java bridge makes a new class ready: "static" (GetStaticFieldID probe), "instance" (GetFieldID probe), "skip". Array classes never get a probe (it crashes ART)
 globalThis.__CB_CLASS_INIT = "static";
 const OVERRIDES_FILE = "mod-overrides.json";
 const SPRITE_DIR = "/sdcard/Pictures";
@@ -258,7 +256,6 @@ globalThis.__coreboundBridgeEvent = function (name, payload) {
     setTimeout(() => { try { handleBridgeEvent(name, payload); } catch (e) { __rawLog("[-] event " + name + " failed: " + e); } }, 0);
 };
 globalThis.__coreboundAgentReady = function () {
-    // runs on Unity's main thread, where the Java bridge must not start (crashed in ART GetFieldID): setTimeout hops to the script's own JS thread
     console.log(`[+] Corebound script ready (stage ${STAGE})` + (STAGE >= 2 ? "; continuing in 2s..." : "; hooks only, no Java and no menu"));
     if (STAGE < 2) return;
     setTimeout(() => {
@@ -299,7 +296,22 @@ Java.perform(function () {
     const SpannableStringClass = Java.use("android.text.SpannableString");
     const ClickableSpanClass = Java.use("android.text.style.ClickableSpan");
     const LinkMovementMethodClass = Java.use("android.text.method.LinkMovementMethod");
-    ["android.app.Activity", "android.content.res.Resources", "android.util.DisplayMetrics", "android.os.Handler", "android.os.Looper", "java.lang.Runnable", "android.widget.FrameLayout", "android.widget.PopupWindow", "android.widget.TextView$BufferType", "android.view.View$OnClickListener", "android.view.View$OnTouchListener", "android.widget.CompoundButton$OnCheckedChangeListener", "java.io.BufferedReader", "java.io.InputStreamReader"].forEach(function (n) {
+    let ShapeDrawable = null, PathShape = null, JPath = null, PaintStyle = null, ColorStateListCls = null;
+    let BuildVersion = null, EnvironmentCls = null, IntentCls = null, UriCls = null;
+    try {
+        ShapeDrawable = Java.use("android.graphics.drawable.ShapeDrawable");
+        PathShape = Java.use("android.graphics.drawable.shapes.PathShape");
+        JPath = Java.use("android.graphics.Path");
+        PaintStyle = Java.use("android.graphics.Paint$Style");
+        ColorStateListCls = Java.use("android.content.res.ColorStateList");
+    } catch (e) { console.log("[menu] polygon style classes unavailable: " + e); }
+    try {
+        BuildVersion = Java.use("android.os.Build$VERSION");
+        EnvironmentCls = Java.use("android.os.Environment");
+        IntentCls = Java.use("android.content.Intent");
+        UriCls = Java.use("android.net.Uri");
+    } catch (e) { console.log("[menu] file access classes unavailable: " + e); }
+    ["android.app.Activity", "android.content.res.Resources", "android.util.DisplayMetrics", "android.os.Handler", "android.os.Looper", "java.lang.Runnable", "android.widget.FrameLayout", "android.widget.PopupWindow", "android.widget.TextView$BufferType", "android.view.View$OnClickListener", "android.view.View$OnTouchListener", "android.widget.CompoundButton$OnCheckedChangeListener", "java.io.BufferedReader", "java.io.InputStreamReader", "android.view.View$OnLayoutChangeListener", "android.graphics.Paint", "android.graphics.drawable.Drawable", "android.graphics.Bitmap", "android.graphics.Bitmap$Config"].forEach(function (n) {
         try { Java.use(n); } catch (e) {}
     });
     Java.scheduleOnMainThread(function () {
@@ -331,18 +343,30 @@ Java.perform(function () {
         const density = metricsInfo.density;
         const screenWidth = metricsInfo.w;
         const screenHeight = metricsInfo.h;
-        const dp = function (value) { return Math.round(Number(value) * density); };
+        const UI_AUTO_FRAC = 0.292;
+        let uiScalePref = 0;
+        try {
+            const sf = JFile.$new(context.getFilesDir(), JString.$new("cbs-ui.json"));
+            if (sf.exists()) uiScalePref = Number(JSON.parse(readTextFile(sf)).scale) || 0;
+        } catch (e) {}
+        const uiAutoScale = Math.max(0.72, Math.min(1.35, (UI_AUTO_FRAC * Math.max(screenWidth, screenHeight) / density) / 390));
+        const UI_SCALE = (uiScalePref >= 0.5 && uiScalePref <= 1.8) ? uiScalePref : uiAutoScale;
+        const dp = function (value) { return Math.round(Number(value) * density * UI_SCALE); };
+        const ts = function (view, size, floor) { view.setTextSize(Math.max(floor || 8, Number(size) * UI_SCALE)); };
         const C = {
-            bg: Color.parseColor("#F2090F17"),
-            panel: Color.parseColor("#FF101923"),
-            section: Color.parseColor("#FF14212D"),
-            field: Color.parseColor("#FF0B121A"),
-            border: Color.parseColor("#FF405363"),
-            text: Color.parseColor("#FFF1F5F7"),
-            muted: Color.parseColor("#FF91A2AF"),
-            accent: Color.parseColor("#FF61D6B2"),
-            accentDark: Color.parseColor("#FF183D3A"),
-            danger: Color.parseColor("#FFE06C76")
+            bg: Color.parseColor("#F20E0E0E"),
+            panel: Color.parseColor("#FF151515"),
+            section: Color.parseColor("#FF1B1B1B"),
+            field: Color.parseColor("#FF0C0C0C"),
+            fieldActive: Color.parseColor("#FF222222"),
+            border: Color.parseColor("#FF3A3A3A"),
+            text: Color.parseColor("#FFEDEDED"),
+            muted: Color.parseColor("#FF8C8C8C"),
+            accent: Color.parseColor("#FFF2F2F2"),
+            accentDark: Color.parseColor("#FF262626"),
+            danger: Color.parseColor("#FFFF4D5E"),
+            hot: Color.parseColor("#FFFF4FA8"),
+            hotDim: Color.parseColor("#FF6E2050")
         };
         let TF_NORMAL = null, TF_MEDIUM = null, TF_MONO = null;
         try { TF_NORMAL = Typeface.create("sans-serif", Typeface.NORMAL.value); } catch (e) {}
@@ -365,15 +389,120 @@ Java.perform(function () {
             value.setMargins(dp(left || 0), dp(top || 0), dp(right || 0), dp(bottom || 0));
             return value;
         }
+        const BORDER_W = Math.max(3, dp(3.5));
+        const polyState = new Map();
+        const polyCache = new Map();
+        let polyOk = ShapeDrawable !== null && PathShape !== null && JPath !== null && PaintStyle !== null;
+        let polyWarned = false;
+        let polyListener = null;
+        function polyFail(e) {
+            polyOk = false;
+            if (!polyWarned) { polyWarned = true; console.log("[menu] polygon style off, flat boxes instead: " + e); }
+        }
+        function polyShape(w, h, c, inset, color, strokeW) {
+            const p = JPath.$new();
+            p.moveTo(inset + c, inset);
+            p.lineTo(w - inset - c, inset);
+            p.lineTo(w - inset, inset + c);
+            p.lineTo(w - inset, h - inset - c);
+            p.lineTo(w - inset - c, h - inset);
+            p.lineTo(inset + c, h - inset);
+            p.lineTo(inset, h - inset - c);
+            p.lineTo(inset, inset + c);
+            p.close();
+            const d = ShapeDrawable.$new(PathShape.$new(p, w, h));
+            d.setIntrinsicWidth(-1);
+            d.setIntrinsicHeight(-1);
+            const paint = d.getPaint();
+            paint.setColor(color);
+            if (strokeW > 0) { paint.setStyle(PaintStyle.STROKE.value); paint.setStrokeWidth(strokeW); }
+            return d;
+        }
+        function applyPoly(view, spec) {
+            if (!polyOk) return;
+            const w = Number(view.getWidth()), h = Number(view.getHeight());
+            if (w < 6 || h < 6) return;
+            if (spec.w === w && spec.h === h) return;
+            const sw = spec.stroke ? BORDER_W : 0;
+            const cut = Math.min(Math.max(dp(3.5), dp(spec.cut * 1.7)), Math.floor(Math.min(w, h) / 3));
+            const key = w + "x" + h + "/" + spec.fill + "/" + spec.stroke + "/" + cut + "/" + sw;
+            const hit = polyCache.get(key);
+            let fill, line = null;
+            if (hit) {
+                fill = hit.fill.getConstantState().newDrawable();
+                if (hit.line) line = hit.line.getConstantState().newDrawable();
+            } else {
+                fill = polyShape(w, h, cut, 0, spec.fill, 0);
+                if (sw > 0) line = polyShape(w, h, cut, sw / 2, spec.stroke, sw);
+                polyCache.set(key, { fill: fill, line: line });
+            }
+            view.setBackground(fill);
+            view.setForeground(line);
+            spec.w = w;
+            spec.h = h;
+        }
+        function getPolyListener() {
+            if (polyListener) return polyListener;
+            polyListener = Java.registerClass({
+                name: "com.corebound.MenuPolyLayout" + Date.now(),
+                implements: [Java.use("android.view.View$OnLayoutChangeListener")],
+                methods: {
+                    onLayoutChange: function (v, l, t, r, b, ol, ot, orr, ob) {
+                        try {
+                            const spec = polyState.get(String(v.hashCode()));
+                            if (spec) applyPoly(v, spec);
+                        } catch (e) { polyFail(e); }
+                    }
+                }
+            }).$new();
+            return polyListener;
+        }
+        function polyRegister(view, color, radius, strokeColor) {
+            const key = String(view.hashCode());
+            let spec = polyState.get(key);
+            if (!spec) {
+                spec = { fill: 0, stroke: 0, cut: 3, w: -1, h: -1 };
+                polyState.set(key, spec);
+                view.addOnLayoutChangeListener(getPolyListener());
+            }
+            spec.fill = color;
+            spec.stroke = strokeColor || 0;
+            spec.cut = radius || 3;
+            spec.w = -1;
+            spec.h = -1;
+            applyPoly(view, spec);
+        }
         function box(view, color, radius, strokeColor) {
             const drawable = GradientDrawable.$new();
             drawable.setColor(color);
             drawable.setCornerRadius.overload("float").call(drawable, 0);
             if (strokeColor) {
-                drawable.setStroke.overload("int", "int").call(drawable, dp(1), strokeColor);
+                drawable.setStroke.overload("int", "int").call(drawable, BORDER_W, strokeColor);
             }
             view.setBackground(drawable);
+            if (polyOk) {
+                try { polyRegister(view, color, radius, strokeColor); } catch (e) { polyFail(e); }
+            }
             return view;
+        }
+        function styleSwitch(sw, on) {
+            if (!ColorStateListCls) return;
+            const s = Java.cast(sw, Switch);
+            s.setThumbTintList(ColorStateListCls.valueOf(on ? C.hot : C.muted));
+            s.setTrackTintList(ColorStateListCls.valueOf(on ? C.hotDim : C.border));
+        }
+        function restyleSwitches(group) {
+            const g = Java.cast(group, ViewGroup);
+            const n = g.getChildCount();
+            for (let i = 0; i < n; i++) {
+                const ch = g.getChildAt(i);
+                const cn = String(ch.getClass().getName());
+                if (cn === "android.widget.Switch") {
+                    styleSwitch(ch, !!Java.cast(ch, Switch).isChecked());
+                } else if (cn === "android.widget.LinearLayout" || cn === "android.widget.ScrollView" || cn === "android.widget.FrameLayout" || cn === "android.widget.HorizontalScrollView") {
+                    restyleSwitches(ch);
+                }
+            }
         }
         let focusClickListener = null;
         function getFocusClickListener() {
@@ -414,6 +543,7 @@ Java.perform(function () {
                             const handler = checkedChangeHandlers.get(key);
                             if (handler) handler(checked);
                             else console.log("[menu] no checked-change handler for tag: " + key);
+                            try { styleSwitch(button, checked); } catch (e) {}
                         } catch (e) {
                             console.log("[menu] checked-change dispatch failed: " + e);
                         }
@@ -434,18 +564,19 @@ Java.perform(function () {
         function label(value, size, color) {
             const view = TextView.$new(context);
             setText(view, value);
-            view.setTextSize(size || 13);
+            ts(view, size || 13);
             view.setTextColor(color || C.text);
             if (TF_NORMAL) try { view.setTypeface(TF_NORMAL); } catch (e) {}
             return view;
         }
+        const INPUT_W = dp(96);
         function input(hint, weight, width) {
             buildStage = stg("input create");
             const view = EditText.$new(context);
             buildStage = stg("input single line");
             view.setSingleLine(true);
             buildStage = stg("input text size");
-            view.setTextSize(12);
+            ts(view, 12);
             buildStage = stg("input hint");
             const hintText = JString.$new(lcHint(hint));
             try {
@@ -474,7 +605,7 @@ Java.perform(function () {
             buildStage = stg("input layout params");
             return {
                 view,
-                lp: margins(params(width || 0, dp(38), weight), 0, 0, 6, 0)
+                lp: margins(params(width ? INPUT_W : 0, dp(38), weight), 0, 0, 6, 0)
             };
         }
         function textArea(hint, minLines) {
@@ -484,7 +615,7 @@ Java.perform(function () {
             try { view.setGravity(Gravity.TOP.value | Gravity.LEFT.value); } catch (e) {}
             try { view.setMinLines(minLines || 6); } catch (e) {}
             try { view.setHorizontallyScrolling(true); } catch (e) {}
-            view.setTextSize(11);
+            ts(view, 11);
             if (TF_MONO) try { view.setTypeface(TF_MONO); } catch (e) {}
             const hintText = JString.$new(lcHint(hint));
             try { view.setHint.overload("java.lang.CharSequence").call(view, hintText); }
@@ -559,10 +690,45 @@ Java.perform(function () {
             registerFloatTarget(tag, view, "button");
             buildStage = stg("button background");
             const background = color === C.danger
-                ? Color.parseColor("#FF351E27")
+                ? Color.parseColor("#FF2A1519")
                 : C.accentDark;
             box(view, background, 3, color || C.accent);
             return view;
+        }
+        function fileAccessState() {
+            let sdk = 0;
+            try { sdk = Number(BuildVersion.SDK_INT.value); } catch (e) {}
+            let ok = false;
+            if (sdk >= 30) {
+                try { ok = !!EnvironmentCls.isExternalStorageManager(); } catch (e) { ok = true; }
+            } else {
+                try { ok = Number(context.checkSelfPermission("android.permission.WRITE_EXTERNAL_STORAGE")) === 0; } catch (e) { ok = true; }
+            }
+            return { ok: ok, sdk: sdk };
+        }
+        const FILE_ACCESS_TAGS = ["export.apply", "import.apply", "import.browse", "atlas.export", "atlas.import", "atlas.browse", "audio.export", "audio.import", "audio.browseFile", "font.browseFile", "font.apply"];
+        let fileAsked = false;
+        function requestFileAccess() {
+            const st = fileAccessState();
+            if (st.ok) return "access already granted";
+            try {
+                if (st.sdk >= 30) {
+                    const pkg = String(context.getPackageName());
+                    try {
+                        const uri = UriCls.parse("package:" + pkg);
+                        context.startActivity(IntentCls.$new("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION", uri));
+                        return "opened the all-files-access page for " + pkg + " - turn it on, then come back";
+                    } catch (e1) {
+                        context.startActivity(IntentCls.$new("android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION"));
+                        return "opened the all-files-access list - find the game and turn it on, then come back";
+                    }
+                }
+                const wanted = Java.array("java.lang.String", ["android.permission.READ_EXTERNAL_STORAGE", "android.permission.WRITE_EXTERNAL_STORAGE"]);
+                context.requestPermissions(wanted, 4207);
+                return "asked for storage permission - accept the dialog";
+            } catch (e) {
+                return "could not open the permission page: " + e;
+            }
         }
         const sectionStates = [];
         const sectionToggleHandlers = new Map();
@@ -571,10 +737,10 @@ Java.perform(function () {
         function uiStateFile() { return JFile.$new(context.getFilesDir(), JString.$new("cbs-ui.json")); }
         function loadUiStore() {
             if (uiStore) return uiStore;
-            uiStore = { folds: {}, floats: [] };
+            uiStore = { folds: {}, floats: [], scale: null, bubble: null };
             try {
                 const f = uiStateFile();
-                if (f.exists()) { const d = JSON.parse(readTextFile(f)); uiStore = { folds: d.folds || {}, floats: d.floats || [] }; }
+                if (f.exists()) { const d = JSON.parse(readTextFile(f)); uiStore = { folds: d.folds || {}, floats: d.floats || [], scale: d.scale || null, bubble: d.bubble || null }; }
             } catch (e) {}
             return uiStore;
         }
@@ -659,6 +825,12 @@ Java.perform(function () {
             if (key.indexOf("tab.") === 0 || key.indexOf("menu.") === 0) return;
             if (!floatEntries.has(key)) floatEntries.set(key, { view: view, kind: kind });
             try { view.setOnTouchListener(getFloatPressTouchListener()); } catch (e) { console.log("[menu] hold detection wiring failed for " + key + ": " + e); }
+        }
+        function removeBubble() {
+            const old = globalThis.__coreboundBubble;
+            globalThis.__coreboundBubble = null;
+            if (!old) return;
+            try { const par = old.getParent(); if (par) Java.cast(par, ViewGroup).removeView(old); } catch (e) {}
         }
         function floatCaption(entry, key) {
             let text = "";
@@ -901,6 +1073,28 @@ Java.perform(function () {
             }).$new();
             return pickerRowListener;
         }
+        function framedScroll(scroll) {
+            const holder = Java.use("android.widget.FrameLayout").$new(context);
+            box(holder, C.panel, 3, C.border);
+            holder.setPadding(BORDER_W, BORDER_W, BORDER_W, BORDER_W);
+            holder.addView(scroll, FrameLayoutParams.$new(-1, -1));
+            return holder;
+        }
+        function showFittedPopup(popup, anchor, desiredH) {
+            let h = desiredH, up = false;
+            try {
+                const loc = Java.array("int", [0, 0]);
+                anchor.getLocationOnScreen(loc);
+                const bounds = floatBounds(), anchorH = Number(anchor.getHeight());
+                const below = bounds.h - (Number(loc[1]) + anchorH) - dp(10), above = Number(loc[1]) - dp(10);
+                if (below < desiredH && above > below) { up = true; h = Math.min(desiredH, above); } else { h = Math.min(desiredH, below); }
+                h = Math.max(h, Math.min(desiredH, dp(120)));
+                popup.setHeight(h);
+                if (up) { popup.showAsDropDown(anchor, 0, -(anchorH + h + dp(4))); return; }
+            } catch (e) { console.log("[popup] fit failed: " + e); }
+            try { popup.setInputMethodMode(2); } catch (e) {}
+            popup.showAsDropDown(anchor, 0, dp(4));
+        }
         function showPicker(targetInput, entries, onSelect) {
             try {
                 const listener = getPickerRowListener();
@@ -928,19 +1122,18 @@ Java.perform(function () {
                 }
                 const scroll = ScrollView.$new(context);
                 scroll.setVerticalScrollBarEnabled(true);
-                box(scroll, C.panel, 3, C.border);
                 scroll.addView(list);
                 const PopupWindow = Java.use("android.widget.PopupWindow");
                 const rowCount = entries ? entries.length : 0;
                 const popupHeight = dp(Math.max(50, Math.min(280, 44 + rowCount * 33)));
-                const popup = PopupWindow.$new(scroll, dp(260), popupHeight, true);
+                const popup = PopupWindow.$new(framedScroll(scroll), dp(260), popupHeight, true);
                 popup.setOutsideTouchable(true);
                 popup.setFocusable(true);
                 try { popup.setElevation(dp(8)); } catch (e) {}
                 activePickerTarget = targetInput;
                 activePickerPopup = popup;
                 activePickerOnSelect = onSelect || null;
-                popup.showAsDropDown(targetInput, 0, dp(4));
+                showFittedPopup(popup, targetInput, popupHeight);
             } catch (e) {
                 console.log("[picker] open failed: " + e);
                 showResult("picker FAILED", String(e));
@@ -1271,16 +1464,15 @@ Java.perform(function () {
             }
             const scroll = ScrollView.$new(context);
             scroll.setVerticalScrollBarEnabled(true);
-            box(scroll, C.panel, 3, C.border);
             scroll.addView(list);
             const PopupWindow = Java.use("android.widget.PopupWindow");
-            const popup = PopupWindow.$new(scroll, Math.min(dp(330), screenWidth - dp(16)), dp(380), true);
+            const popup = PopupWindow.$new(framedScroll(scroll), Math.min(dp(330), screenWidth - dp(16)), dp(380), true);
             popup.setOutsideTouchable(true);
             popup.setFocusable(true);
             try { popup.setElevation(dp(8)); } catch (e) {}
             tapRowOnPick = onPick;
             tapRowPopup = popup;
-            popup.showAsDropDown(anchor, 0, dp(4));
+            showFittedPopup(popup, anchor, dp(380));
         }
         function fetchAndFillSpriteRect(pathInputObj, xInputObj, yInputObj, wInputObj, hInputObj, captionView, silent, actionLabel) {
             const pathVal = textValue(pathInputObj.view);
@@ -1410,46 +1602,6 @@ Java.perform(function () {
             try { fos.write(byteArray); }
             finally { try { fos.close(); } catch (e) {} }
         }
-        let fileBrowserRowListener = null;
-        let fileBrowserOnPick = null;
-        let fileBrowserList = null;
-        let fileBrowserPopup = null;
-        function getFileBrowserRowListener() {
-            if (fileBrowserRowListener) return fileBrowserRowListener;
-            fileBrowserRowListener = Java.registerClass({
-                name: "com.corebound.MenuFileBrowserRow" + Date.now(),
-                implements: [Java.use("android.view.View$OnClickListener")],
-                methods: {
-                    onClick: function (v) {
-                        try {
-                            const raw = v.getTag() ? JString.valueOf(v.getTag()).toString() : "";
-                            const entry = JSON.parse(raw);
-                            if (entry.t === "file") {
-                                if (fileBrowserOnPick) fileBrowserOnPick(entry.p);
-                                if (fileBrowserPopup) { try { fileBrowserPopup.dismiss(); } catch (e) {} }
-                                fileBrowserPopup = null; fileBrowserOnPick = null;
-                            } else {
-                                renderFileBrowserDir(entry.p);
-                            }
-                        } catch (e) {
-                            console.log("[file browser] row click failed: " + e);
-                        }
-                    }
-                }
-            }).$new();
-            return fileBrowserRowListener;
-        }
-        function addBrowserRow(displayText, tagJson, color, listener) {
-            const rowView = label(displayText, 11, color);
-            padding(rowView, 8, 7, 8, 7);
-            rowView.setClickable(true);
-            try { rowView.setTag.overload("java.lang.Object").call(rowView, JString.$new(tagJson)); }
-            catch (e) { rowView.setTag(JString.$new(tagJson)); }
-            rowView.setOnClickListener(listener);
-            fileBrowserList.addView(rowView, params(-1, -2));
-        }
-        let fileBrowserExts = [".png"];
-        let fileBrowserDir = "/sdcard";
         function javaDirEntries(dirStr) {
             let children = null;
             try { children = JFile.$new(JString.$new(dirStr)).listFiles(); } catch (e) {}
@@ -1460,68 +1612,18 @@ Java.perform(function () {
             }
             return out;
         }
-        function renderFileBrowserDir(dirPath, hostEntries) {
-            if (!fileBrowserList) return;
-            fileBrowserList.removeAllViews();
-            const listener = getFileBrowserRowListener();
-            let dirStr = String(dirPath || "/sdcard");
-            while (dirStr.length > 1 && dirStr.endsWith("/")) dirStr = dirStr.slice(0, -1);
-            fileBrowserDir = dirStr;
-            const own = hostEntries ? null : javaDirEntries(dirStr);
-            const entries = hostEntries || own || [];
-            const headerRow = label(dirStr + "", 9, C.muted);
-            padding(headerRow, 8, 6, 8, 4);
-            fileBrowserList.addView(headerRow, params(-1, -2));
-            if (dirStr !== "/") {
-                const cut = dirStr.lastIndexOf("/");
-                addBrowserRow(".. (up)", JSON.stringify({ t: "dir", p: cut <= 0 ? "/" : dirStr.slice(0, cut) }), C.muted, listener);
-            }
-            const join = function (n) { return (dirStr === "/" ? "" : dirStr) + "/" + n; };
-            const byName = function (x, y) { return x.name.toLowerCase() < y.name.toLowerCase() ? -1 : x.name.toLowerCase() > y.name.toLowerCase() ? 1 : 0; };
-            const dirEntries = entries.filter(function (e) { return e.isDir && e.name.charAt(0) !== "."; }).sort(byName);
-            const fileEntries = entries.filter(function (e) {
-                return !e.isDir && e.name.charAt(0) !== "." && fileBrowserExts.some(function (x) { return e.name.toLowerCase().endsWith(x); });
-            }).sort(byName);
-            dirEntries.forEach(function (d) {
-                addBrowserRow("[dir] " + d.name, JSON.stringify({ t: "dir", p: join(d.name) }), C.text, listener);
-            });
-            fileEntries.forEach(function (f) {
-                addBrowserRow("[" + fileBrowserExts[0].slice(1) + "] " + f.name, JSON.stringify({ t: "file", p: join(f.name) }), C.accent, listener);
-            });
-            if (dirEntries.length === 0 && fileEntries.length === 0) {
-                const empty = label(hostEntries || own ? "(empty - no folders or " + fileBrowserExts.join(" / ") + " files here)" : "(this app cannot list the folder - waiting for the root listing)", 10, C.muted);
-                padding(empty, 8, 8, 8, 8);
-                fileBrowserList.addView(empty, params(-1, -2));
-            }
-            if (!hostEntries) { try { globalThis.__coreboundBridgeEvent("uiListDirRequest", { dir: dirStr }); } catch (e) {} }
-        }
         globalThis.__coreboundFileList = function (dir, entries) {
-            try { Java.scheduleOnMainThread(function () { try { if (fileBrowserList && fileBrowserPopup && fileBrowserDir === dir) renderFileBrowserDir(dir, entries); } catch (e) {} }); } catch (e) {}
-        };
-        function showFileBrowser(anchorView, startDir, onPick, exts) {
             try {
-                fileBrowserExts = exts || [".png"];
-                fileBrowserOnPick = onPick;
-                fileBrowserList = LinearLayout.$new(context);
-                fileBrowserList.setOrientation(LinearLayout.VERTICAL.value);
-                padding(fileBrowserList, 2, 2, 2, 2);
-                renderFileBrowserDir(startDir);
-                const scroll = ScrollView.$new(context);
-                scroll.setVerticalScrollBarEnabled(true);
-                box(scroll, C.panel, 3, C.border);
-                scroll.addView(fileBrowserList);
-                const PopupWindow = Java.use("android.widget.PopupWindow");
-                const popup = PopupWindow.$new(scroll, dp(280), dp(320), true);
-                popup.setOutsideTouchable(true);
-                popup.setFocusable(true);
-                try { popup.setElevation(dp(8)); } catch (e) {}
-                fileBrowserPopup = popup;
-                popup.showAsDropDown(anchorView, 0, dp(4));
-            } catch (e) {
-                console.log("[file browser] open failed: " + e);
-                showResult("file browser FAILED", String(e));
-            }
-        }
+                Java.scheduleOnMainThread(function () {
+                    try {
+                        if (spriteBrowserMode === "files" && spriteBrowserList && spriteBrowserPopup && filesDirOf(spriteBrowserPath) === dir) {
+                            fileHost = { dir: dir, entries: entries };
+                            renderSpriteBrowserLevel(false);
+                        }
+                    } catch (e) {}
+                });
+            } catch (e) {}
+        };
         let spriteBrowserRowListener = null;
         let spriteBrowserList = null;
         let spriteBrowserPopup = null;
@@ -1532,6 +1634,12 @@ Java.perform(function () {
         let spriteRecents = [];
         let spritePins = [];
         let spriteStoreLoaded = false;
+        let spriteBrowserMode = "assets";
+        let spriteStash = null;
+        let fileStore = { pins: [], recents: [] };
+        let fileBrowserOnPick = null;
+        let fileBrowserExts = [".png"];
+        let fileHost = null;
         function spriteStoreFile() { return JFile.$new(context.getFilesDir(), JString.$new("cbs-browser.json")); }
         function loadSpriteStore() {
             if (spriteStoreLoaded) return;
@@ -1546,11 +1654,15 @@ Java.perform(function () {
                 const data = JSON.parse(text);
                 spriteRecents = data.recents || [];
                 spritePins = data.pins || [];
+                fileStore = { pins: data.filePins || [], recents: data.fileRecents || [] };
             } catch (e) { console.log("[sprite browser] store load failed: " + e); }
         }
         function saveSpriteStore() {
             try {
-                const bytes = JString.$new(JSON.stringify({ recents: spriteRecents, pins: spritePins })).getBytes(JString.$new("UTF-8"));
+                const inFiles = spriteBrowserMode === "files" && spriteStash;
+                const out = inFiles ? { recents: spriteStash.recents, pins: spriteStash.pins, filePins: spritePins, fileRecents: spriteRecents }
+                    : { recents: spriteRecents, pins: spritePins, filePins: fileStore.pins, fileRecents: fileStore.recents };
+                const bytes = JString.$new(JSON.stringify(out)).getBytes(JString.$new("UTF-8"));
                 const fos = FileOutputStream.$new(spriteStoreFile());
                 fos.write(bytes, 0, bytes.length);
                 fos.close();
@@ -1623,6 +1735,7 @@ Java.perform(function () {
             try {
                 const q = spriteBrowserSearch ? textValue(spriteBrowserSearch.view) : "";
                 if (!q) return;
+                if (spriteBrowserMode === "files") { runFileSearch(q); return; }
                 spriteBrowserToken++;
                 spriteBrowserList.removeAllViews();
                 tapSpanRegistry.clear();
@@ -1652,6 +1765,14 @@ Java.perform(function () {
         function closeSpriteBrowser() {
             if (spriteBrowserPopup) { try { spriteBrowserPopup.dismiss(); } catch (e) {} }
             spriteBrowserToken++;
+            if (spriteStash) {
+                fileStore = { pins: spritePins, recents: spriteRecents };
+                spritePins = spriteStash.pins; spriteRecents = spriteStash.recents;
+                spriteStash = null;
+                spriteBrowserMode = "assets";
+                saveSpriteStore();
+            }
+            spriteBrowserMode = "assets"; fileBrowserOnPick = null; fileHost = null;
             spriteBrowserPopup = null; spriteBrowserOnLeaf = null; spriteBrowserOnFolder = null; spriteBrowserPath = []; spriteBrowserTab = "browse";
         }
         function handleSpriteBrowserEntry(entry) {
@@ -1662,7 +1783,14 @@ Java.perform(function () {
                 } else if (entry.t === "search") {
                     runSpriteSearch();
                 } else if (entry.t === "refresh") {
+                    fileHost = null;
                     renderSpriteBrowserLevel(true);
+                } else if (entry.t === "fleaf") {
+                    const picked = String(entry.p), cb = fileBrowserOnPick;
+                    spriteRecents = [{ key: picked, label: picked.slice(picked.lastIndexOf("/") + 1), p: picked }].concat(spriteRecents.filter(function (r) { return r.key !== picked; })).slice(0, 12);
+                    saveSpriteStore();
+                    closeSpriteBrowser();
+                    if (cb) cb(picked);
                 } else if (entry.t === "back") {
                     renderSpriteBrowserLevel(false);
                 } else if (entry.t === "tab") {
@@ -1786,7 +1914,7 @@ Java.perform(function () {
             const view = TextView.$new(context);
             try { view.setText.overload("java.lang.CharSequence").call(view, spannable); }
             catch (e) { view.setText(spannable); }
-            view.setTextSize(11);
+            ts(view, 11);
             view.setTextColor(C.muted);
             if (TF_NORMAL) try { view.setTypeface(TF_NORMAL); } catch (e) {}
             padding(view, 8, 7, 8, 7);
@@ -1834,7 +1962,7 @@ Java.perform(function () {
                 spriteBrowserCrumb.addView(c, params(-2, -2));
             };
             const sep = function () { const x = label("/", 10, C.muted); padding(x, 0, 4, 0, 4); spriteBrowserCrumb.addView(x, params(-2, -2)); };
-            addCrumb("Game", [], spriteBrowserPath.length ? C.muted : C.accent);
+            addCrumb(spriteBrowserMode === "files" ? "/" : "Game", [], spriteBrowserPath.length ? C.muted : C.accent);
             const start = Math.max(0, spriteBrowserPath.length - 3);
             if (start > 0) { sep(); addCrumb("..", spriteBrowserPath.slice(0, start), C.muted); }
             for (let i = start; i < spriteBrowserPath.length; i++) {
@@ -1851,8 +1979,8 @@ Java.perform(function () {
             const pinKey = spriteBrowserPath.join("/");
             const pinned = spritePins.some(function (x) { return x.path.join("/") === pinKey; });
             if (spriteBrowserPath.length > 0) addBtn(pinned ? "UNPIN" : "PIN", pinned ? { t: "unpin", path: spriteBrowserPath } : { t: "pin" }, C.accent);
-            if (spriteBrowserOnFolder && spriteBrowserPath.length > 0) addBtn("USE FOLDER", { t: "folder" }, C.accent);
-            addBtn("CACHE", { t: "clearcache" }, C.muted);
+            if (spriteBrowserMode === "assets" && spriteBrowserOnFolder && spriteBrowserPath.length > 0) addBtn("USE FOLDER", { t: "folder" }, C.accent);
+            if (spriteBrowserMode === "assets") addBtn("CACHE", { t: "clearcache" }, C.muted);
             addBtn("X", { t: "close" }, C.muted);
             spriteBrowserTabs.removeAllViews();
             [["browse", "BROWSE"], ["pinned", "PINNED " + spritePins.length], ["recent", "RECENT " + spriteRecents.length]].forEach(function (tb) {
@@ -1937,10 +2065,12 @@ Java.perform(function () {
             if (spriteBrowserTab === "recent") {
                 setBrowserStatus(spriteRecents.length + " recent pick(s)");
                 spriteRecents.forEach(function (rec) {
-                    addSpriteBrowserRow("▪ " + rec.key, JSON.stringify({ t: "leaf", key: rec.label, full: null, resolvesTo: rec.resolvesTo }), C.accent, listener);
+                    if (spriteBrowserMode === "files") addSpriteBrowserRow("▪ " + rec.key, JSON.stringify({ t: "fleaf", p: rec.p }), C.accent, listener);
+                    else addSpriteBrowserRow("▪ " + rec.key, JSON.stringify({ t: "leaf", key: rec.label, full: null, resolvesTo: rec.resolvesTo }), C.accent, listener);
                 });
                 return;
             }
+            if (spriteBrowserMode === "files") { renderFileLevel(); return; }
             ensureSpriteCache();
             const path = spriteBrowserPath.slice();
             const cached = fresh ? null : spriteCacheGet(path);
@@ -1950,9 +2080,19 @@ Java.perform(function () {
         }
         function showSpriteCatalogBrowser(anchorView, onLeaf, onFolder) {
             try {
+                if (spriteStash || spriteBrowserPopup) closeSpriteBrowser();
+                spriteBrowserMode = "assets";
                 spriteBrowserOnLeaf = onLeaf;
                 spriteBrowserOnFolder = onFolder || null;
                 spriteBrowserPath = [];
+                openBrowserShell(anchorView);
+            } catch (e) {
+                console.log("[sprite browser] open failed: " + e);
+                showResult("sprite browser FAILED", String(e));
+            }
+        }
+        function openBrowserShell(anchorView) {
+            try {
                 spriteBrowserTab = "browse";
                 spriteBrowserList = LinearLayout.$new(context);
                 spriteBrowserList.setOrientation(LinearLayout.VERTICAL.value);
@@ -1963,7 +2103,7 @@ Java.perform(function () {
                 spriteBrowserTabs = makeRow();
                 spriteBrowserStatus = label("", 9, C.muted);
                 padding(spriteBrowserStatus, 6, 3, 6, 3);
-                spriteBrowserSearch = input("search from here: words, any order  (kind:audio  kind:atlas ...)", 1);
+                spriteBrowserSearch = input(spriteBrowserMode === "files" ? "search from here: words, any order" : "search from here: words, any order  (kind:audio  kind:atlas ...)", 1);
                 const searchRow = makeRow();
                 searchRow.addView(spriteBrowserSearch.view, spriteBrowserSearch.lp);
                 searchRow.addView(browserButton("GO", { t: "search" }, C.accent, false), margins(params(dp(48), dp(36)), 3, 0, 0, 0));
@@ -1994,6 +2134,102 @@ Java.perform(function () {
             } catch (e) {
                 console.log("[sprite browser] open failed: " + e);
                 showResult("sprite browser FAILED", String(e));
+            }
+        }
+        function filesDirOf(path) { return "/" + path.join("/"); }
+        function joinDir(dirStr, name) { return (dirStr === "/" ? "" : dirStr) + "/" + name; }
+        function fileExtOk(name) {
+            const n = String(name).toLowerCase();
+            return fileBrowserExts.some(function (x) { return n.endsWith(x); });
+        }
+        function sortByName(x, y) {
+            const a = x.name.toLowerCase(), b = y.name.toLowerCase();
+            return a < b ? -1 : a > b ? 1 : 0;
+        }
+        function renderFileLevel() {
+            const dirStr = filesDirOf(spriteBrowserPath);
+            const listener = getSpriteBrowserRowListener();
+            const hosted = fileHost && fileHost.dir === dirStr;
+            const entries = hosted ? fileHost.entries : javaDirEntries(dirStr);
+            if (!entries) {
+                const wait = label("(this app cannot list this folder - asking the root side ...)", 10, C.muted);
+                padding(wait, 8, 8, 8, 8);
+                spriteBrowserList.addView(wait, params(-1, -2));
+                setBrowserStatus(dirStr + "  -  waiting for the root listing");
+                try { globalThis.__coreboundBridgeEvent("uiListDirRequest", { dir: dirStr }); } catch (e) {}
+                return;
+            }
+            const dirs = entries.filter(function (e) { return e.isDir && e.name.charAt(0) !== "."; }).sort(sortByName);
+            const files = entries.filter(function (e) { return !e.isDir && e.name.charAt(0) !== "." && fileExtOk(e.name); }).sort(sortByName);
+            dirs.forEach(function (d) { addSpriteBrowserRow("▸ " + d.name, JSON.stringify({ t: "dir", key: d.name }), C.text, listener); });
+            files.forEach(function (f) { addSpriteBrowserRow("▪ " + f.name, JSON.stringify({ t: "fleaf", p: joinDir(dirStr, f.name) }), C.accent, listener); });
+            if (dirs.length === 0 && files.length === 0) {
+                const empty = label("(nothing here - no folders or " + fileBrowserExts.join(" / ") + " files)", 10, C.muted);
+                padding(empty, 8, 8, 8, 8);
+                spriteBrowserList.addView(empty, params(-1, -2));
+            }
+            setBrowserStatus(dirStr + "  -  " + dirs.length + " folder(s), " + files.length + " file(s)");
+        }
+        function runFileSearch(q) {
+            try {
+                spriteBrowserToken++;
+                spriteBrowserList.removeAllViews();
+                tapSpanRegistry.clear();
+                const listener = getSpriteBrowserRowListener();
+                const base = spriteBrowserPath.slice(), baseDir = filesDirOf(base);
+                const words = q.toLowerCase().split(" ").filter(function (w) { return w.length > 0; });
+                const found = [];
+                let visited = 0, partial = false;
+                const walk = function (dirStr, rel, depth) {
+                    const ents = javaDirEntries(dirStr);
+                    if (!ents) return;
+                    ents.sort(sortByName);
+                    for (let i = 0; i < ents.length; i++) {
+                        if (found.length >= 150 || visited > 6000) { partial = true; return; }
+                        const e = ents[i];
+                        if (e.name.charAt(0) === ".") continue;
+                        visited++;
+                        const relName = rel ? rel + "/" + e.name : e.name;
+                        const hay = relName.toLowerCase();
+                        const hit = words.every(function (w) { return hay.indexOf(w) >= 0; });
+                        if (e.isDir) {
+                            if (hit) found.push({ dir: true, rel: relName });
+                            if (depth < 5) walk(joinDir(dirStr, e.name), relName, depth + 1);
+                        } else if (hit && fileExtOk(e.name)) found.push({ dir: false, rel: relName });
+                    }
+                };
+                walk(baseDir, "", 0);
+                setBrowserStatus(found.length + " result(s) for " + q + " in " + baseDir + (partial ? "  (partial, narrow it)" : ""));
+                addSpriteBrowserRow("<- back to " + baseDir, JSON.stringify({ t: "back" }), C.muted, listener);
+                found.forEach(function (r) {
+                    const entry = r.dir ? { t: "goto", path: base.concat(r.rel.split("/")) } : { t: "fleaf", p: joinDir(baseDir, r.rel) };
+                    addSpriteBrowserRow((r.dir ? "▸ " : "▪ ") + r.rel, JSON.stringify(entry), r.dir ? C.text : C.accent, listener);
+                });
+            } catch (e) { console.log("[file browser] search failed: " + e); }
+        }
+        function showFileBrowser(anchorView, startDir, onPick, exts) {
+            try {
+                if (spriteStash || spriteBrowserPopup) closeSpriteBrowser();
+                loadSpriteStore();
+                fileBrowserExts = exts || [".png"];
+                fileBrowserOnPick = onPick;
+                fileHost = null;
+                spriteStash = { pins: spritePins, recents: spriteRecents };
+                spritePins = fileStore.pins;
+                spriteRecents = fileStore.recents;
+                spriteBrowserMode = "files";
+                spriteBrowserOnLeaf = null;
+                spriteBrowserOnFolder = null;
+                let dir = String(startDir || "/sdcard");
+                while (dir.length > 1 && dir.endsWith("/")) dir = dir.slice(0, -1);
+                let isDir = false;
+                try { isDir = !!JFile.$new(JString.$new(dir)).isDirectory(); } catch (e) {}
+                if (!isDir && dir.lastIndexOf(".") > dir.lastIndexOf("/")) dir = dir.slice(0, Math.max(1, dir.lastIndexOf("/")));
+                spriteBrowserPath = dir.split("/").filter(function (x) { return x.length > 0; });
+                openBrowserShell(anchorView);
+            } catch (e) {
+                console.log("[file browser] open failed: " + e);
+                showResult("file browser FAILED", String(e));
             }
         }
         let enemyPathBrowserRowListener = null;
@@ -2171,15 +2407,14 @@ Java.perform(function () {
                 renderWorldRoomBrowserLevel();
                 const scroll = ScrollView.$new(context);
                 scroll.setVerticalScrollBarEnabled(true);
-                box(scroll, C.panel, 3, C.border);
                 scroll.addView(worldRoomBrowserList);
                 const PopupWindow = Java.use("android.widget.PopupWindow");
-                const popup = PopupWindow.$new(scroll, dp(300), dp(340), true);
+                const popup = PopupWindow.$new(framedScroll(scroll), dp(300), dp(340), true);
                 popup.setOutsideTouchable(true);
                 popup.setFocusable(true);
                 try { popup.setElevation(dp(8)); } catch (e) {}
                 worldRoomBrowserPopup = popup;
-                popup.showAsDropDown(anchorView, 0, dp(4));
+                showFittedPopup(popup, anchorView, dp(340));
             } catch (e) {
                 console.log("[world room browser] open failed: " + e);
                 showResult("world room browser FAILED", String(e));
@@ -2195,15 +2430,14 @@ Java.perform(function () {
                 renderEnemyPathBrowserLevel();
                 const scroll = ScrollView.$new(context);
                 scroll.setVerticalScrollBarEnabled(true);
-                box(scroll, C.panel, 3, C.border);
                 scroll.addView(enemyPathBrowserList);
                 const PopupWindow = Java.use("android.widget.PopupWindow");
-                const popup = PopupWindow.$new(scroll, dp(300), dp(340), true);
+                const popup = PopupWindow.$new(framedScroll(scroll), dp(300), dp(340), true);
                 popup.setOutsideTouchable(true);
                 popup.setFocusable(true);
                 try { popup.setElevation(dp(8)); } catch (e) {}
                 enemyPathBrowserPopup = popup;
-                popup.showAsDropDown(anchorView, 0, dp(4));
+                showFittedPopup(popup, anchorView, dp(340));
             } catch (e) {
                 console.log("[enemy path browser] open failed: " + e);
                 showResult("enemy path browser FAILED", String(e));
@@ -2222,6 +2456,8 @@ Java.perform(function () {
             if (previous && previous.getParent()) {
                 Java.cast(previous.getParent(), ViewGroup).removeView(previous);
             }
+            try { removeBubble(); } catch (e) {}
+            try { const oldWin = globalThis.__coreboundWgWindow; globalThis.__coreboundWgWindow = null; if (oldWin) oldWin.dismiss(); } catch (e) {}
             buildStage = stg("create panel");
             const panel = LinearLayout.$new(context);
             panel.setOrientation(LinearLayout.VERTICAL.value);
@@ -2254,7 +2490,7 @@ Java.perform(function () {
             const TAB_DEFS = [
                 { key: "main", label: "MAIN" },
                 { key: "sandbox", label: "SANDBOX" },
-                { key: "sprites", label: "SPRITES" },
+                { key: "sprites", label: "ASSETS" },
                 { key: "worldgen", label: "WORLDGEN" },
                 { key: "crates", label: "CRATES" },
                 { key: "explore", label: "EXPLORE" },
@@ -2300,15 +2536,46 @@ Java.perform(function () {
             padding(statusLabel, 8, 6, 8, 6);
             box(statusLabel, C.field, 3, C.border);
             contentArea.addView(statusLabel, margins(params(-1, -2), 0, 0, 0, 6));
+            buildStage = stg("create file access bar");
+            const permBar = LinearLayout.$new(context);
+            permBar.setOrientation(LinearLayout.HORIZONTAL.value);
+            try { permBar.setGravity(Gravity.CENTER_VERTICAL.value); } catch (e) {}
+            padding(permBar, 8, 5, 5, 5);
+            box(permBar, C.section, 3, C.hot);
+            permBar.addView(label("file access is off: importing and exporting outside the game folder will fail", 10, C.text), params(0, -2, 1));
+            permBar.addView(action("GRANT ACCESS", "perm.files", C.hot), margins(params(dp(104), dp(30)), 6, 0, 0, 0));
+            contentArea.addView(permBar, margins(params(-1, -2), 0, 0, 0, 6));
+            let permWatch = 0;
+            function refreshPermBar() {
+                let ok = true;
+                try { ok = fileAccessState().ok; } catch (e) {}
+                permBar.setVisibility(ok ? View.GONE.value : View.VISIBLE.value);
+                return ok;
+            }
+            function watchFileAccess() {
+                const mine = ++permWatch;
+                let tries = 0;
+                const tick = function () {
+                    if (mine !== permWatch || tries++ > 60) return;
+                    Java.scheduleOnMainThread(function () {
+                        try {
+                            if (refreshPermBar()) { permWatch++; setText(statusLabel, "files: access granted"); }
+                        } catch (e) {}
+                    });
+                    setTimeout(tick, 1500);
+                };
+                setTimeout(tick, 1500);
+            }
+            refreshPermBar();
             let body = tabBodies.main;
             buildStage = stg("create item controls");
             const item = section("ITEM", "Drop override");
             const itemName = input("Item name or id:...", 1);
-            const itemAmount = input("Amount", undefined, dp(78));
+            const itemAmount = input("Amount", undefined, INPUT_W);
             const itemRow = row(item);
             itemRow.addView(itemName.view, itemName.lp);
             itemRow.addView(action("▲", "picker.itemDropName", C.muted), margins(params(dp(30), dp(38)), 0, 0, 4, 0));
-            itemRow.addView(itemAmount.view, margins(params(dp(78), dp(38)), 0, 0, 0, 0));
+            itemRow.addView(itemAmount.view, margins(params(INPUT_W, dp(38)), 0, 0, 0, 0));
             const itemRarity = input("Rarity 0-7", 1);
             const itemAction = row(item);
             itemAction.addView(itemRarity.view, itemRarity.lp);
@@ -2361,7 +2628,7 @@ Java.perform(function () {
             enemyRow2.addView(damageScale.view, damageScale.lp);
             const broken = Switch.$new(context);
             setText(broken, "broken");
-            broken.setTextSize(11);
+            ts(broken, 11);
             broken.setTextColor(C.text);
             broken.setChecked(false);
             enemy.addView(broken, margins(params(-1, -2), 0, 0, 0, 3));
@@ -2370,7 +2637,7 @@ Java.perform(function () {
             enemyTeamRow.addView(enemyTeam.view, enemyTeam.lp);
             const enemyTargetsSameTeam = Switch.$new(context);
             setText(enemyTargetsSameTeam, "target same team");
-            enemyTargetsSameTeam.setTextSize(11);
+            ts(enemyTargetsSameTeam, 11);
             enemyTargetsSameTeam.setTextColor(C.text);
             enemyTargetsSameTeam.setChecked(false);
             enemy.addView(enemyTargetsSameTeam, margins(params(-1, -2), 0, 0, 0, 3));
@@ -2392,15 +2659,15 @@ Java.perform(function () {
             lootTierRow.addView(action("GET", "loot.get"), params(dp(64), dp(38)));
             lootTierRow.addView(action("CMD", "loot.cmd", C.muted), margins(params(dp(60), dp(38)), 4, 0, 0, 0));
             const lootItems = input("Items, comma-separated: Turret, Ranger Core, Core filter", 1);
-            loot.addView(lootItems.view, margins(params(-1, -2), 0, 0, 0, 6));
+            loot.addView(lootItems.view, margins(params(-1, dp(38)), 0, 0, 0, 6));
             const lootRarity = input("Rarity per item: 1/6 (bracket)  {1 3 5} (exact)  -1 (relic)", 1);
-            loot.addView(lootRarity.view, margins(params(-1, -2), 0, 0, 0, 6));
+            loot.addView(lootRarity.view, margins(params(-1, dp(38)), 0, 0, 0, 6));
             const lootWeight = input("Weight/chance per rarity: 10  {0.66 0.46}  auto (blank=auto)", 1);
-            loot.addView(lootWeight.view, margins(params(-1, -2), 0, 0, 0, 6));
+            loot.addView(lootWeight.view, margins(params(-1, dp(38)), 0, 0, 0, 6));
             const lootAmount = input("Amount per item (optional): 3  {1 2 3}", 1);
-            loot.addView(lootAmount.view, margins(params(-1, -2), 0, 0, 0, 6));
+            loot.addView(lootAmount.view, margins(params(-1, dp(38)), 0, 0, 0, 6));
             const lootChance = input("Entry chance min/max (optional): 0/1  or {per-rarity}", 1);
-            loot.addView(lootChance.view, margins(params(-1, -2), 0, 0, 0, 6));
+            loot.addView(lootChance.view, margins(params(-1, dp(38)), 0, 0, 0, 6));
             const lootAction = row(loot);
             lootAction.addView(action("SET TIER", "loot.set"), params(0, dp(36), 1));
             lootAction.addView(action("CLEAR", "loot.clear", C.danger), margins(params(dp(68), dp(36)), 6, 0, 0, 0));
@@ -2431,12 +2698,12 @@ Java.perform(function () {
             etPathRow.addView(action("LOAD", "enemytext.load"), params(dp(64), dp(38)));
             const etLocRow = row(enemyText);
             const etKind = input("stat / attribute", 1);
-            const etRow = input("Row", undefined, dp(56));
-            const etIndex = input("Index", undefined, dp(56));
+            const etRow = input("Row", undefined, INPUT_W);
+            const etIndex = input("Index", undefined, INPUT_W);
             etLocRow.addView(etKind.view, etKind.lp);
             etLocRow.addView(action("▲", "picker.enemyTextKind", C.muted), margins(params(dp(26), dp(38)), 0, 0, 4, 0));
-            etLocRow.addView(etRow.view, margins(params(dp(56), dp(38)), 0, 0, 4, 0));
-            etLocRow.addView(etIndex.view, margins(params(dp(56), dp(38)), 0, 0, 0, 0));
+            etLocRow.addView(etRow.view, margins(params(INPUT_W, dp(38)), 0, 0, 4, 0));
+            etLocRow.addView(etIndex.view, margins(params(INPUT_W, dp(38)), 0, 0, 0, 0));
             const etFieldRow = row(enemyText);
             const etField = input("Field: type/name/value/color/isDiff/dynamicallyChanged", 1);
             etFieldRow.addView(etField.view, etField.lp);
@@ -2464,13 +2731,13 @@ Java.perform(function () {
             const sandbox = section("SANDBOX", "Enemy laboratory");
             const sandboxEnabled = Switch.$new(context);
             setText(sandboxEnabled, "sandbox mode (enables manual spawning below)");
-            sandboxEnabled.setTextSize(11);
+            ts(sandboxEnabled, 11);
             sandboxEnabled.setTextColor(C.text);
             sandboxEnabled.setChecked(false);
             sandbox.addView(sandboxEnabled, margins(params(-1, -2), 0, 0, 0, 4));
             const sandboxAutoKill = Switch.$new(context);
             setText(sandboxAutoKill, "auto-kill natural spawns");
-            sandboxAutoKill.setTextSize(11);
+            ts(sandboxAutoKill, 11);
             sandboxAutoKill.setTextColor(C.text);
             sandboxAutoKill.setChecked(false);
             sandbox.addView(sandboxAutoKill, margins(params(-1, -2), 0, 0, 0, 4));
@@ -2489,7 +2756,7 @@ Java.perform(function () {
             sandboxTeamRow.addView(sandboxOffset.view, sandboxOffset.lp);
             const sandboxTargetsSameTeam = Switch.$new(context);
             setText(sandboxTargetsSameTeam, "target same team");
-            sandboxTargetsSameTeam.setTextSize(11);
+            ts(sandboxTargetsSameTeam, 11);
             sandboxTargetsSameTeam.setTextColor(C.text);
             sandboxTargetsSameTeam.setChecked(false);
             sandbox.addView(sandboxTargetsSameTeam, margins(params(-1, -2), 0, 0, 0, 3));
@@ -2508,7 +2775,7 @@ Java.perform(function () {
             sandboxStatsRow2.addView(action("TEAMS", "sandbox.teamprobe", C.muted), params(dp(60), dp(36)));
             const sandboxAiDisabled = Switch.$new(context);
             setText(sandboxAiDisabled, "disable all enemy ai");
-            sandboxAiDisabled.setTextSize(11);
+            ts(sandboxAiDisabled, 11);
             sandboxAiDisabled.setTextColor(C.text);
             sandboxAiDisabled.setChecked(false);
             sandbox.addView(sandboxAiDisabled, margins(params(-1, -2), 0, 0, 0, 3));
@@ -2527,7 +2794,7 @@ Java.perform(function () {
             possessAction2.addView(action("TRACKED", "tracked"), params(dp(88), dp(36)));
             const duelToggle = Switch.$new(context);
             setText(duelToggle, "enemy-vs-enemy duel");
-            duelToggle.setTextSize(11);
+            ts(duelToggle, 11);
             duelToggle.setTextColor(C.text);
             duelToggle.setChecked(false);
             control.addView(duelToggle, margins(params(-1, -2), 0, 6, 0, 0));
@@ -2554,31 +2821,31 @@ Java.perform(function () {
             npcToolRow.addView(action("ARCHETYPES (all enemies)", "npc.arch", C.muted), params(-1, dp(34)));
             const npcEnable = Switch.$new(context);
             setText(npcEnable, "enable spawning as an enemy");
-            npcEnable.setTextSize(11);
+            ts(npcEnable, 11);
             npcEnable.setTextColor(C.text);
             npcEnable.setChecked(false);
             npc.addView(npcEnable, margins(params(-1, -2), 0, 6, 0, 3));
             const npcImmortal = Switch.$new(context);
             setText(npcImmortal, "player body immortal (linked damage still applies)");
-            npcImmortal.setTextSize(11);
+            ts(npcImmortal, 11);
             npcImmortal.setTextColor(C.text);
             npcImmortal.setChecked(true);
             npc.addView(npcImmortal, margins(params(-1, -2), 0, 0, 0, 3));
             const npcAi = Switch.$new(context);
             setText(npcAi, "keep enemy ai on (auto-fire / native attacks)");
-            npcAi.setTextSize(11);
+            ts(npcAi, 11);
             npcAi.setTextColor(C.text);
             npcAi.setChecked(true);
             npc.addView(npcAi, margins(params(-1, -2), 0, 0, 0, 3));
             const npcSteer = Switch.$new(context);
             setText(npcSteer, "stick steers movement only (weapons keep auto-aiming)");
-            npcSteer.setTextSize(11);
+            ts(npcSteer, 11);
             npcSteer.setTextColor(C.text);
             npcSteer.setChecked(true);
             npc.addView(npcSteer, margins(params(-1, -2), 0, 0, 0, 3));
             const npcGate = Switch.$new(context);
             setText(npcGate, "weapons fire only when an enemy is in range");
-            npcGate.setTextSize(11);
+            ts(npcGate, 11);
             npcGate.setTextColor(C.text);
             npcGate.setChecked(true);
             npc.addView(npcGate, margins(params(-1, -2), 0, 0, 0, 3));
@@ -2603,10 +2870,12 @@ Java.perform(function () {
             spritePathRow.addView(spritePath.view, spritePath.lp);
             spritePathRow.addView(action("BROWSE", "picker.spriteBrowse", C.muted), params(dp(70), dp(36)));
             const spriteX = input("X", 1), spriteY = input("Y", 1), spriteWidth = input("W", 1), spriteHeight = input("H", 1);
-            const spriteRegionRow = row(sprite);
-            [[spriteX, "picker.spriteX"], [spriteY, "picker.spriteY"], [spriteWidth, "picker.spriteWidth"], [spriteHeight, "picker.spriteHeight"]].forEach(function (pair) {
-                spriteRegionRow.addView(pair[0].view, pair[0].lp);
-                spriteRegionRow.addView(action("▲", pair[1], C.muted), margins(params(dp(20), dp(36)), 0, 0, 3, 0));
+            const spriteRegionRows = [row(sprite), row(sprite)], spriteRegionButtons = [];
+            [[spriteX, "picker.spriteX"], [spriteY, "picker.spriteY"], [spriteWidth, "picker.spriteWidth"], [spriteHeight, "picker.spriteHeight"]].forEach(function (pair, i) {
+                const regionButton = action("▲", pair[1], C.muted);
+                spriteRegionButtons.push(regionButton);
+                spriteRegionRows[i >> 1].addView(pair[0].view, pair[0].lp);
+                spriteRegionRows[i >> 1].addView(regionButton, margins(params(dp(24), dp(38)), 0, 0, i % 2 ? 0 : 6, 0));
             });
             const spriteModeRow = row(sprite);
             const assetModes = ["preview", "export", "import"];
@@ -2748,10 +3017,23 @@ Java.perform(function () {
             audioActionRow2.addView(action("RESTORE", "audio.restore", C.muted), margins(params(dp(78), dp(36)), 4, 0, 0, 0));
             body.addView(audioSec, margins(params(-1, -2), 0, 0, 0, 8));
             body = tabBodies.worldgen;
+            buildStage = stg("create world editor window pages");
+            const wgPages = {};
+            const wgContent = LinearLayout.$new(context);
+            wgContent.setOrientation(LinearLayout.VERTICAL.value);
+            ["room", "map", "plan", "world"].forEach(function (k) {
+                const page = LinearLayout.$new(context);
+                page.setOrientation(LinearLayout.VERTICAL.value);
+                wgPages[k] = page;
+                wgContent.addView(page, params(-1, -2));
+            });
+            const wgTop = LinearLayout.$new(context);
+            wgTop.setOrientation(LinearLayout.VERTICAL.value);
+            const wgResult = textArea("what the buttons report shows up here", 4);
             buildStage = stg("create worldgen controls");
-            const worldgen = section("WORLD GENERATOR", "ASCII room editor (tiles + doors + markers)");
+            const worldgen = section("ROOM EDITOR", "ASCII room editor (tiles + doors + markers)");
             const wgPath = input("Scrapyard/0, Quarry/3, ...", 1);
-            const wgPathRow = row(worldgen);
+            const wgPathRow = row(wgTop);
             wgPathRow.addView(wgPath.view, wgPath.lp);
             wgPathRow.addView(action("BROWSE", "picker.wgBrowse", C.muted), margins(params(dp(78), dp(38)), 0, 0, 4, 0));
             wgPathRow.addView(action("DUMP", "wg.dump"), params(dp(64), dp(38)));
@@ -2760,22 +3042,24 @@ Java.perform(function () {
             const wgApplyRow = row(worldgen);
             wgApplyRow.addView(action("APPLY EDIT", "wg.apply", C.accent), params(0, dp(36), 1));
             wgApplyRow.addView(action("CLEAR", "wg.clear", C.muted), margins(params(dp(70), dp(36)), 4, 0, 0, 0));
-            const wgGildedBoostRow = row(worldgen);
+            const wgBoost = section("WORLD BOOST", "Boost the selected world to gilded");
+            const wgGildedBoostRow = row(wgBoost);
             const wgGildedBoost = action("BOOST SELECTED WORLD TO GILDED", "wg.gildedBoost", C.accent);
             wgGildedBoostRow.addView(wgGildedBoost, margins(params(-1, dp(36)), 0, 6, 0, 0));
             const wgGildedSlot = Switch.$new(context);
             setText(wgGildedSlot, "gilded slot in the boost menu");
-            wgGildedSlot.setTextSize(11);
+            ts(wgGildedSlot, 11);
             wgGildedSlot.setTextColor(C.text);
             wgGildedSlot.setChecked(false);
-            worldgen.addView(wgGildedSlot, margins(params(-1, -2), 0, 6, 0, 2));
+            wgBoost.addView(wgGildedSlot, margins(params(-1, -2), 0, 6, 0, 2));
             const wgBoostButton = Switch.$new(context);
             setText(wgBoostButton, "boost button on every unlocked world");
-            wgBoostButton.setTextSize(11);
+            ts(wgBoostButton, 11);
             wgBoostButton.setTextColor(C.text);
             wgBoostButton.setChecked(false);
-            worldgen.addView(wgBoostButton, margins(params(-1, -2), 0, 6, 0, 2));
-            body.addView(worldgen, margins(params(-1, -2), 0, 0, 0, 8));
+            wgBoost.addView(wgBoostButton, margins(params(-1, -2), 0, 6, 0, 2));
+            wgPages.room.addView(worldgen, margins(params(-1, -2), 0, 0, 0, 8));
+            wgPages.world.addView(wgBoost, margins(params(-1, -2), 0, 0, 0, 8));
             buildStage = stg("create worldgen viewer controls");
             const wgViewer = section("WORLD VIEWER", "Map of the rooms this run generated");
             const wgMapRow = row(wgViewer);
@@ -2786,7 +3070,7 @@ Java.perform(function () {
             const wgMap = textArea("Start a run, then tap MAP. Long-press the text to select/copy it.", 12);
             const WG_MAP_SIZES = [4, 6, 8, 11];
             let wgMapSizeIdx = 1;
-            try { wgMap.view.setTextSize(WG_MAP_SIZES[wgMapSizeIdx]); } catch (e) {}
+            try { ts(wgMap.view, WG_MAP_SIZES[wgMapSizeIdx], 3); } catch (e) {}
             wgViewer.addView(wgMap.view, wgMap.lp);
             buildStage = stg("create worldgen map filter/overlay toggles");
             function miniSwitch(checked) {
@@ -2835,7 +3119,7 @@ Java.perform(function () {
             wgViewer.addView(label("plan overlay", 9, C.accent), margins(params(-1, -2), 0, 6, 0, 2));
             const wgOverlayToggles = toggleGrid(wgViewer, WG_OVERLAY_TOGGLES, false);
             function readMapLayers() { return Object.assign({}, readToggles(wgTileToggles), readToggles(wgMarkToggles), readToggles(wgOverlayToggles)); }
-            body.addView(wgViewer, margins(params(-1, -2), 0, 0, 0, 8));
+            wgPages.map.addView(wgViewer, margins(params(-1, -2), 0, 0, 0, 8));
             buildStage = stg("create worldgen plan details controls");
             const wgPlan = section("PLAN DETAILS", "Water, gates, decorations, planned enemies (from WorldPlan)");
             const wgPlanRow1 = row(wgPlan);
@@ -2846,18 +3130,18 @@ Java.perform(function () {
             wgPlanRow2.addView(action("DECORATIONS", "wg.planDeco"), params(0, dp(36), 1));
             wgPlanRow2.addView(action("ENEMIES", "wg.planEnemies"), margins(params(0, dp(36), 1), 4, 0, 0, 0));
             wgPlanRow2.addView(action("RAW", "wg.planRaw", C.muted), margins(params(0, dp(36), 1), 4, 0, 0, 0));
-            body.addView(wgPlan, margins(params(-1, -2), 0, 0, 0, 8));
+            wgPages.plan.addView(wgPlan, margins(params(-1, -2), 0, 0, 0, 8));
             buildStage = stg("create worldgen room properties controls");
             const wgProps = section("ROOM PROPERTIES", "Scalar fields on the RoomData asset itself");
             const wgPropsFieldRow = row(wgProps);
             const wgPropsField = input("weight/prioritized/isShort/minSectorsFromEnd", 1);
-            const wgPropsValue = input("New value", undefined, dp(90));
+            const wgPropsValue = input("New value", undefined, INPUT_W);
             wgPropsFieldRow.addView(wgPropsField.view, wgPropsField.lp);
             wgPropsFieldRow.addView(action("▲", "picker.wgPropsField", C.muted), margins(params(dp(26), dp(38)), 0, 0, 4, 0));
-            wgPropsFieldRow.addView(wgPropsValue.view, margins(params(dp(90), dp(38)), 0, 0, 0, 0));
+            wgPropsFieldRow.addView(wgPropsValue.view, margins(params(INPUT_W, dp(38)), 0, 0, 0, 0));
             const wgPropsAction = row(wgProps);
             wgPropsAction.addView(action("APPLY FIELD", "wg.propsApply"), params(0, dp(36), 1));
-            body.addView(wgProps, margins(params(-1, -2), 0, 0, 0, 8));
+            wgPages.room.addView(wgProps, margins(params(-1, -2), 0, 0, 0, 8));
             buildStage = stg("create worldgen door controls");
             const wgDoors = section("DOORS", "Entrance / exits (bottom, height, side)");
             const wgDoorWhichRow = row(wgDoors);
@@ -2877,7 +3161,13 @@ Java.perform(function () {
             wgDoorHsRow.addView(action("▲", "picker.wgDoorSide", C.muted), params(dp(26), dp(38)));
             const wgDoorAction = row(wgDoors);
             wgDoorAction.addView(action("SET DOOR", "wg.doorApply"), params(0, dp(36), 1));
-            body.addView(wgDoors, margins(params(-1, -2), 0, 0, 0, 8));
+            wgPages.room.addView(wgDoors, margins(params(-1, -2), 0, 0, 0, 8));
+            buildStage = stg("create world editor launcher");
+            const wgLaunch = section("WORLD EDITOR", "Edit rooms, view the map and the plan, boost a world - all in one window");
+            const wgLaunchRow = row(wgLaunch);
+            wgLaunchRow.addView(action("OPEN EDITOR", "wg.open", C.accent), params(0, dp(38), 1));
+            wgLaunchRow.addView(action("OPEN MAP", "wg.openMap"), margins(params(0, dp(38), 1), 4, 0, 0, 0));
+            body.addView(wgLaunch, margins(params(-1, -2), 0, 0, 0, 8));
             body = tabBodies.main;
             buildStage = stg("create stat controls");
             const stat = section("PLAYER", "Stats");
@@ -2952,7 +3242,7 @@ Java.perform(function () {
             statAdvRow6.addView(statWeaponDetachExtension.view, statWeaponDetachExtension.lp);
             const statCoreColorsInverted = Switch.$new(context);
             setText(statCoreColorsInverted, "core colors inverted");
-            statCoreColorsInverted.setTextSize(11);
+            ts(statCoreColorsInverted, 11);
             statCoreColorsInverted.setTextColor(C.text);
             statCoreColorsInverted.setChecked(false);
             statAdv.addView(statCoreColorsInverted, margins(params(-1, -2), 0, 0, 0, 4));
@@ -2968,29 +3258,29 @@ Java.perform(function () {
             diagRow.addView(action("CONFIGURE LIST", "configure.list"), params(0, dp(34), 1));
             const verbose = Switch.$new(context);
             setText(verbose, "verbose");
-            verbose.setTextSize(11);
+            ts(verbose, 11);
             verbose.setTextColor(C.text);
             verbose.setChecked(true);
             diag.addView(verbose, margins(params(-1, -2), 0, 0, 0, 3));
             const compendiumTrace = Switch.$new(context);
             setText(compendiumTrace, "compendium call tracer (debug)");
-            compendiumTrace.setTextSize(11);
+            ts(compendiumTrace, 11);
             compendiumTrace.setTextColor(C.text);
             compendiumTrace.setChecked(false);
             diag.addView(compendiumTrace, margins(params(-1, -2), 0, 0, 0, 3));
             const crateTrace = Switch.$new(context);
             setText(crateTrace, "crate path tracer (debug)");
-            crateTrace.setTextSize(11);
+            ts(crateTrace, 11);
             crateTrace.setTextColor(C.text);
             crateTrace.setChecked(false);
             const crateBoostRedirect = Switch.$new(context);
             setText(crateBoostRedirect, "gilded crate boost redirect (workaround)");
-            crateBoostRedirect.setTextSize(11);
+            ts(crateBoostRedirect, 11);
             crateBoostRedirect.setTextColor(C.text);
             crateBoostRedirect.setChecked(false);
             const crateBoostPatchBack = Switch.$new(context);
             setText(crateBoostPatchBack, "relabel redirected crate back to gilded");
-            crateBoostPatchBack.setTextSize(11);
+            ts(crateBoostPatchBack, 11);
             crateBoostPatchBack.setTextColor(C.text);
             crateBoostPatchBack.setChecked(true);
             const symbolRow = row(diag);
@@ -2999,7 +3289,7 @@ Java.perform(function () {
             symbolRow.addView(action("METHODS", "methods"), margins(params(dp(78), dp(36)), 0, 0, 0, 0));
             symbolRow.addView(action("FIELDS", "fields"), params(dp(68), dp(36)));
             const configRow = row(diag);
-            const configRole = input("item or enemy", undefined, dp(92));
+            const configRole = input("item or enemy", undefined, INPUT_W);
             const configClass = input("class=X (optional)", 1);
             const configMethod = input("method=Y (optional)", 1);
             configRow.addView(configRole.view, configRole.lp);
@@ -3047,7 +3337,7 @@ Java.perform(function () {
             if (DEV_UI) crateOverviewRow.addView(action("SNIFFER DUMP", "crate.sniffDump", C.muted), margins(params(0, dp(34), 1), 4, 0, 0, 0));
             const crateSniffSwitch = Switch.$new(context);
             setText(crateSniffSwitch, "return-value sniffer (passive)");
-            crateSniffSwitch.setTextSize(11);
+            ts(crateSniffSwitch, 11);
             crateSniffSwitch.setTextColor(C.text);
             crateSniffSwitch.setChecked(false);
             if (DEV_UI) crateOverview.addView(crateSniffSwitch, margins(params(-1, -2), 0, 0, 0, 3));
@@ -3058,12 +3348,12 @@ Java.perform(function () {
             const crateFieldValue = input("New value", 1);
             crateFieldRow.addView(crateField.view, crateField.lp);
             crateFieldRow.addView(action("▲", "picker.crateField", C.muted), margins(params(dp(26), dp(38)), 0, 0, 4, 0));
-            crateFieldRow.addView(crateFieldValue.view, margins(params(dp(80), dp(38)), 0, 0, 0, 0));
+            crateFieldRow.addView(crateFieldValue.view, margins(params(INPUT_W, dp(38)), 0, 0, 0, 0));
             const crateFieldApplyRow = row(crateLimits);
             crateFieldApplyRow.addView(action("APPLY FIELD", "crate.field"), params(-1, dp(36)));
             const crateFreeSpeedups = Switch.$new(context);
             setText(crateFreeSpeedups, "free crate speedups");
-            crateFreeSpeedups.setTextSize(11);
+            ts(crateFreeSpeedups, 11);
             crateFreeSpeedups.setTextColor(C.text);
             crateFreeSpeedups.setChecked(false);
             crateLimits.addView(crateFreeSpeedups, margins(params(-1, -2), 0, 0, 0, 3));
@@ -3090,8 +3380,8 @@ Java.perform(function () {
             const crateArrValue = input("New value", 1);
             crateArrRow.addView(crateArr.view, crateArr.lp);
             crateArrRow.addView(action("▲", "picker.crateArr", C.muted), margins(params(dp(26), dp(38)), 0, 0, 4, 0));
-            crateArrRow.addView(crateArrIndex.view, margins(params(dp(56), dp(38)), 0, 0, 4, 0));
-            crateArrRow.addView(crateArrValue.view, margins(params(dp(80), dp(38)), 0, 0, 0, 0));
+            crateArrRow.addView(crateArrIndex.view, margins(params(INPUT_W, dp(38)), 0, 0, 4, 0));
+            crateArrRow.addView(crateArrValue.view, margins(params(INPUT_W, dp(38)), 0, 0, 0, 0));
             const crateArrApplyRow = row(crateTimers);
             crateArrApplyRow.addView(action("SET ARRAY ENTRY", "crate.arr"), params(-1, dp(34)));
             body.addView(crateTimers, margins(params(-1, -2), 0, 0, 0, 8));
@@ -3104,16 +3394,16 @@ Java.perform(function () {
             crateGrantRow.addView(action("▲", "picker.crateGrantWorld", C.muted), margins(params(dp(24), dp(38)), 0, 0, 3, 0));
             crateGrantRow.addView(crateGrantBoost.view, crateGrantBoost.lp);
             crateGrantRow.addView(action("▲", "picker.crateGrantBoost", C.muted), margins(params(dp(24), dp(38)), 0, 0, 3, 0));
-            crateGrantRow.addView(crateGrantCount.view, margins(params(dp(44), dp(38)), 0, 0, 0, 0));
+            crateGrantRow.addView(crateGrantCount.view, margins(params(INPUT_W, dp(38)), 0, 0, 0, 0));
             const crateGrantShards = Switch.$new(context);
             setText(crateGrantShards, "give shards (crate only)");
-            crateGrantShards.setTextSize(11);
+            ts(crateGrantShards, 11);
             crateGrantShards.setTextColor(C.text);
             crateGrantShards.setChecked(false);
             crateGrant.addView(crateGrantShards, margins(params(-1, -2), 0, 0, 0, 3));
             const crateGrantShell = Switch.$new(context);
             setText(crateGrantShell, "is shell (crate only)");
-            crateGrantShell.setTextSize(11);
+            ts(crateGrantShell, 11);
             crateGrantShell.setTextColor(C.text);
             crateGrantShell.setChecked(false);
             crateGrant.addView(crateGrantShell, margins(params(-1, -2), 0, 0, 0, 3));
@@ -3129,7 +3419,7 @@ Java.perform(function () {
             crateSpawnRow.addView(action("▲", "picker.crateSpawnWorld", C.muted), margins(params(dp(24), dp(38)), 0, 0, 3, 0));
             crateSpawnRow.addView(crateSpawnBoost.view, crateSpawnBoost.lp);
             crateSpawnRow.addView(action("▲", "picker.crateSpawnBoost", C.muted), margins(params(dp(24), dp(38)), 0, 0, 3, 0));
-            crateSpawnRow.addView(crateSpawnCount.view, margins(params(dp(44), dp(38)), 0, 0, 0, 0));
+            crateSpawnRow.addView(crateSpawnCount.view, margins(params(INPUT_W, dp(38)), 0, 0, 0, 0));
             const crateSpawnOffRow = row(crateSpawn);
             const crateSpawnDx = input("Shift right (default 0)", 1);
             const crateSpawnDy = input("Shift up (default 1.5)", 1);
@@ -3143,7 +3433,7 @@ Java.perform(function () {
             const crateEditKind = input("List: stored or opening", 1);
             const crateEditIndex = input("Slot #", 1);
             crateEditRow.addView(crateEditKind.view, crateEditKind.lp);
-            crateEditRow.addView(crateEditIndex.view, margins(params(dp(56), dp(38)), 0, 0, 0, 0));
+            crateEditRow.addView(crateEditIndex.view, margins(params(INPUT_W, dp(38)), 0, 0, 0, 0));
             const crateEditRow2 = row(crateEdit);
             const crateEditWorld = input("World (blank = keep)", 1);
             const crateEditBoost = input("Rarity 0-7 (blank = keep)", 1);
@@ -3160,7 +3450,7 @@ Java.perform(function () {
             const crateLootTier = input("Row #", 1);
             crateLootWorldRow.addView(crateLootWorld.view, crateLootWorld.lp);
             crateLootWorldRow.addView(action("\u25B2", "picker.crateLootWorld", C.muted), margins(params(dp(24), dp(38)), 0, 0, 3, 0));
-            crateLootWorldRow.addView(crateLootTier.view, margins(params(dp(56), dp(38)), 0, 0, 0, 0));
+            crateLootWorldRow.addView(crateLootTier.view, margins(params(INPUT_W, dp(38)), 0, 0, 0, 0));
             const crateLootListRow = row(crateLoot);
             crateLootListRow.addView(action("LIST TABLES + POOL", "crate.lootList"), params(-1, dp(34)));
             const crateLootValRow = row(crateLoot);
@@ -3191,7 +3481,7 @@ Java.perform(function () {
             const crateGilded = section("GILDED", "Boost-7 crate workarounds");
             const crateAllow7 = Switch.$new(context);
             setText(crateAllow7, "force-allow gilded (skip data-row check)");
-            crateAllow7.setTextSize(11);
+            ts(crateAllow7, 11);
             crateAllow7.setTextColor(C.text);
             crateAllow7.setChecked(false);
             crateGilded.addView(crateAllow7, margins(params(-1, -2), 0, 0, 0, 3));
@@ -3225,13 +3515,13 @@ Java.perform(function () {
             rewardItemRow.addView(action("▲", "picker.rewardRarity", C.muted), margins(params(dp(22), dp(38)), 0, 0, 0, 0));
             const rewardShards = Switch.$new(context);
             setText(rewardShards, "give shards (crate only)");
-            rewardShards.setTextSize(11);
+            ts(rewardShards, 11);
             rewardShards.setTextColor(C.text);
             rewardShards.setChecked(false);
             customReward.addView(rewardShards, margins(params(-1, -2), 0, 0, 0, 3));
             const rewardShell = Switch.$new(context);
             setText(rewardShell, "is shell (crate only)");
-            rewardShell.setTextSize(11);
+            ts(rewardShell, 11);
             rewardShell.setTextColor(C.text);
             rewardShell.setChecked(false);
             customReward.addView(rewardShell, margins(params(-1, -2), 0, 0, 0, 3));
@@ -3242,7 +3532,7 @@ Java.perform(function () {
             const promoSpoof = section("PROMO CODE SPOOF", "Fake a code claim locally - chains chh -> chi -> chj, like a real multi-reward code");
             const promoSpoofEnabled = Switch.$new(context);
             setText(promoSpoofEnabled, "main hook enabled");
-            promoSpoofEnabled.setTextSize(11);
+            ts(promoSpoofEnabled, 11);
             promoSpoofEnabled.setTextColor(C.text);
             promoSpoofEnabled.setChecked(false);
             promoSpoof.addView(promoSpoofEnabled, margins(params(-1, -2), 0, 0, 0, 4));
@@ -3254,7 +3544,7 @@ Java.perform(function () {
             function buildSpoofStep(parserName, stepLabel, itemHint) {
                 const stepEnabled = Switch.$new(context);
                 setText(stepEnabled, lc(stepLabel) + " step enabled");
-                stepEnabled.setTextSize(11);
+                ts(stepEnabled, 11);
                 stepEnabled.setTextColor(C.text);
                 stepEnabled.setChecked(false);
                 promoSpoof.addView(stepEnabled, margins(params(-1, -2), 0, 0, 0, 3));
@@ -3271,13 +3561,13 @@ Java.perform(function () {
                 if (parserName === "cfb") {
                     shardsSwitch = Switch.$new(context);
                     setText(shardsSwitch, "give shards");
-                    shardsSwitch.setTextSize(11);
+                    ts(shardsSwitch, 11);
                     shardsSwitch.setTextColor(C.text);
                     shardsSwitch.setChecked(false);
                     promoSpoof.addView(shardsSwitch, margins(params(-1, -2), 0, 0, 0, 2));
                     shellSwitch = Switch.$new(context);
                     setText(shellSwitch, "is shell");
-                    shellSwitch.setTextSize(11);
+                    ts(shellSwitch, 11);
                     shellSwitch.setTextColor(C.text);
                     shellSwitch.setChecked(false);
                     promoSpoof.addView(shellSwitch, margins(params(-1, -2), 0, 0, 0, 4));
@@ -3381,6 +3671,14 @@ Java.perform(function () {
             floatsRow.addView(action("SHOW ALL", "floats.show", C.muted), margins(params(0, dp(34), 1), 4, 0, 0, 0));
             floatsRow.addView(action("REMOVE ALL", "floats.clear", C.danger), margins(params(0, dp(34), 1), 4, 0, 0, 0));
             body.addView(floatsSec, margins(params(-1, -2), 0, 0, 0, 8));
+            const uiSec = section("INTERFACE", "Menu size");
+            uiSec.addView(label("scale now " + UI_SCALE.toFixed(2) + "  (auto " + uiAutoScale.toFixed(2) + ", screen " + screenWidth + "x" + screenHeight + " px)", 10, C.muted), margins(params(-1, -2), 0, 0, 0, 4));
+            const uiScaleRow = row(uiSec);
+            const uiScaleInput = input("0.5 - 1.8, or auto", 1);
+            uiScaleRow.addView(uiScaleInput.view, uiScaleInput.lp);
+            uiScaleRow.addView(action("APPLY", "ui.scale.apply"), margins(params(dp(60), dp(38)), 0, 0, 4, 0));
+            uiScaleRow.addView(action("AUTO", "ui.scale.auto", C.muted), params(dp(52), dp(38)));
+            body.addView(uiSec, margins(params(-1, -2), 0, 0, 0, 8));
             const rawSection = section("RAW", "__ENGINE__ command");
             const rawRow = row(rawSection);
             const rawCommand = input("rpc.exports... or any __ENGINE__ CLI command", 1);
@@ -3416,8 +3714,7 @@ Java.perform(function () {
                 contentArea.addView(tabScrolls[def.key], params(-1, 0, 1));
             });
             applyInitialFolds(TAB_DEFS.map(function (def) { return tabBodies[def.key]; }));
-            const contentAreaExpandedHeight = Math.floor(screenHeight * 0.86);
-            panel.addView(contentArea, params(-1, contentAreaExpandedHeight));
+            panel.addView(contentArea, params(-1, 0, 1));
             function setActiveTab(tabName) {
                 TAB_DEFS.forEach(function (def) {
                     const isActive = def.key === tabName;
@@ -3439,6 +3736,7 @@ Java.perform(function () {
                 rendered = rendered === undefined ? String(value) : rendered;
                 setText(output, labelText + "\\n" + rendered);
                 setText(statusLabel, labelText + ": " + oneLine(value));
+                try { setEditableText(wgResult.view, labelText + "\\n" + rendered); } catch (e) {}
                 const terminalLines = ("[ui] " + labelText + ":\\n" + rendered).replace(/\\\\n/g, "\\n").split("\\n");
                 for (let i = 0; i < terminalLines.length; i++) console.log(terminalLines[i]);
                 try {
@@ -3511,6 +3809,10 @@ Java.perform(function () {
                         const tag = view.getTag() ? view.getTag().toString() : "";
                         try {
                             syncAssetPanel(tag);
+                            if (!fileAsked && FILE_ACCESS_TAGS.indexOf(tag) >= 0) {
+                                fileAsked = true;
+                                if (!fileAccessState().ok) { setText(statusLabel, "files: " + requestFileAccess()); watchFileAccess(); }
+                            }
                             if (tag === "item.apply") {
                                 const iName = textValue(itemName.view) || "";
                                 const iAmount = numberValue(itemAmount.view);
@@ -3635,6 +3937,14 @@ Java.perform(function () {
                                 const eaC = textValue(etAddColor.view) || "";
                                 callLogged("enemy text add", "enemytext add " + eaP + " " + eaK + " " + eaR + " " + eaT + " " + eaN + " | " + eaV + (eaC ? " | " + eaC : ""), null,
                                     function () { return rpc.exports.setEnemyText({ enemyPath: eaP || null, kind: eaK, action: "add", row: eaR, type: eaT, name: eaN, value: eaV, color: eaC || null }); });
+                            } else if (tag === "wg.open") {
+                                openWorldEditor("room");
+                            } else if (tag === "wg.openMap") {
+                                openWorldEditor("map");
+                            } else if (tag === "wg.close") {
+                                closeWorldEditor();
+                            } else if (tag.indexOf("wg.page.") === 0) {
+                                showWorldPage(tag.slice(8));
                             } else if (tag === "wg.dump") {
                                 call("worldgen dump", function () {
                                     const result = rpc.exports.dumpRoomAscii(textValue(wgPath.view) || null);
@@ -3675,7 +3985,7 @@ Java.perform(function () {
                                 });
                             } else if (tag === "wg.mapZoom") {
                                 wgMapSizeIdx = (wgMapSizeIdx + 1) % WG_MAP_SIZES.length;
-                                wgMap.view.setTextSize(WG_MAP_SIZES[wgMapSizeIdx]);
+                                ts(wgMap.view, WG_MAP_SIZES[wgMapSizeIdx], 3);
                                 showResult("map text size", WG_MAP_SIZES[wgMapSizeIdx] + " sp");
                             } else if (tag === "wg.mapClear") {
                                 setEditableText(wgMap.view, "");
@@ -4166,6 +4476,29 @@ Java.perform(function () {
                             } else if (tag === "tap.last") {
                                 if (tapLastResult) showTapResults(tapLastResult, tapPickBtn, tapPickInto);
                                 else showResult("tap to identify", "nothing yet - press TAP TO IDENTIFY and tap something");
+                            } else if (tag === "perm.files") {
+                                if (fileAccessState().ok) {
+                                    refreshPermBar();
+                                    setText(statusLabel, "files: access already granted");
+                                } else {
+                                    setText(statusLabel, "files: " + requestFileAccess());
+                                    watchFileAccess();
+                                }
+                            } else if (tag === "ui.scale.apply" || tag === "ui.scale.auto") {
+                                const scaleRaw = tag === "ui.scale.auto" ? "auto" : textValue(uiScaleInput.view).toLowerCase();
+                                let scaleWant = null, scaleBad = false;
+                                if (scaleRaw !== "" && scaleRaw !== "auto") {
+                                    scaleWant = Number(scaleRaw);
+                                    if (!Number.isFinite(scaleWant) || scaleWant < 0.5 || scaleWant > 1.8) scaleBad = true;
+                                }
+                                if (scaleBad) {
+                                    showResult("ui scale", "use a number from 0.5 to 1.8, or auto");
+                                } else {
+                                    loadUiStore().scale = scaleWant;
+                                    saveUiFoldState();
+                                    showResult("ui scale", "saved " + (scaleWant === null ? "auto" : scaleWant) + " - rebuilding the menu");
+                                    globalThis.__coreboundBridgeEvent("uiReload", {});
+                                }
                             } else if (tag === "picker.spriteBrowse") {
                                 showSpriteCatalogBrowser(spritePathRow.getChildAt(1), function (resolvesTo) {
                                     setEditableText(spritePath.view, buildSpritePath(resolvesTo));
@@ -4396,6 +4729,8 @@ Java.perform(function () {
             etEditRow.getChildAt(2).setOnClickListener(actionListener);
             etAddRow.getChildAt(1).setOnClickListener(actionListener);
             etAddRow2.getChildAt(1).setOnClickListener(actionListener);
+            wgLaunchRow.getChildAt(0).setOnClickListener(actionListener);
+            wgLaunchRow.getChildAt(1).setOnClickListener(actionListener);
             wgPathRow.getChildAt(1).setOnClickListener(actionListener);
             wgPathRow.getChildAt(2).setOnClickListener(actionListener);
             wgApplyRow.getChildAt(0).setOnClickListener(actionListener);
@@ -4437,7 +4772,7 @@ Java.perform(function () {
             spriteTapRow.getChildAt(0).setOnClickListener(actionListener);
             spriteTapRow.getChildAt(1).setOnClickListener(actionListener);
             spritePathRow.getChildAt(1).setOnClickListener(actionListener);
-            [1, 3, 5, 7].forEach(function (i) { spriteRegionRow.getChildAt(i).setOnClickListener(actionListener); });
+            spriteRegionButtons.forEach(function (b) { b.setOnClickListener(actionListener); });
             assetModes.forEach(function (m) { assetModeButtons[m].setOnClickListener(actionListener); });
             for (let i = 0; i < 4; i++) spritePreviewAction.getChildAt(i).setOnClickListener(actionListener);
             importPathRow.getChildAt(1).setOnClickListener(actionListener);
@@ -4675,22 +5010,174 @@ Java.perform(function () {
                     showResult("free crate speedups FAILED", String(e));
                 }
             });
+        let wgWindow = null;
+        let wgWindowFrame = null;
+        let wgWindowTab = "room";
+        const wgTabButtons = {};
+        const WG_PAGE_DEFS = [["room", "ROOM"], ["map", "MAP"], ["plan", "PLAN"], ["world", "WORLD"]];
+        function detachView(v) {
+            try { const par = v.getParent(); if (par) Java.cast(par, ViewGroup).removeView(v); } catch (e) {}
+        }
+        function showWorldPage(key) {
+            wgWindowTab = key;
+            for (const k in wgPages) wgPages[k].setVisibility(k === key ? View.VISIBLE.value : View.GONE.value);
+            for (const k in wgTabButtons) {
+                const on = k === key;
+                box(wgTabButtons[k], on ? C.accentDark : C.section, 3, on ? C.accent : C.border);
+            }
+        }
+        function buildWorldWindow() {
+            const frame = LinearLayout.$new(context);
+            frame.setOrientation(LinearLayout.VERTICAL.value);
+            box(frame, C.panel, 3, C.border);
+            padding(frame, 4, 4, 4, 4);
+            const head = LinearLayout.$new(context);
+            head.setOrientation(LinearLayout.HORIZONTAL.value);
+            head.setGravity(Gravity.CENTER_VERTICAL.value);
+            const title = label("World editor", 12, C.text);
+            padding(title, 6, 0, 6, 0);
+            head.addView(title, params(0, -2, 1));
+            const closeBtn = action("X", "wg.close", C.muted);
+            closeBtn.setOnClickListener(actionListener);
+            head.addView(closeBtn, params(dp(44), dp(32)));
+            frame.addView(head, margins(params(-1, -2), 0, 0, 0, 3));
+            frame.addView(wgTop, margins(params(-1, -2), 0, 0, 0, 3));
+            const tabs = LinearLayout.$new(context);
+            tabs.setOrientation(LinearLayout.HORIZONTAL.value);
+            WG_PAGE_DEFS.forEach(function (def) {
+                const b = action(def[1], "wg.page." + def[0], C.muted);
+                b.setOnClickListener(actionListener);
+                wgTabButtons[def[0]] = b;
+                tabs.addView(b, margins(params(0, dp(34), 1), 0, 0, 3, 0));
+            });
+            frame.addView(tabs, margins(params(-1, -2), 0, 0, 0, 4));
+            const scroll = ScrollView.$new(context);
+            scroll.setVerticalScrollBarEnabled(true);
+            scroll.addView(wgContent);
+            frame.addView(scroll, params(-1, 0, 1));
+            frame.addView(wgResult.view, margins(params(-1, dp(96)), 0, 4, 0, 0));
+            return frame;
+        }
+        function openWorldEditor(page) {
+            try {
+                if (wgWindow && wgWindow.isShowing()) { showWorldPage(page); return; }
+                if (!wgWindowFrame) wgWindowFrame = buildWorldWindow();
+                detachView(wgWindowFrame);
+                showWorldPage(page);
+                const dm = dmInfo(context.getResources().getDisplayMetrics());
+                const pw = Math.floor(Math.min(dm.w * 0.94, dp(560)));
+                const ph = Math.floor(dm.h * 0.9);
+                const popup = Java.use("android.widget.PopupWindow").$new(wgWindowFrame, pw, ph, true);
+                popup.setOutsideTouchable(false);
+                popup.setFocusable(true);
+                try { popup.setInputMethodMode(1); popup.setSoftInputMode(16); } catch (e) {}
+                try { popup.setElevation(dp(8)); } catch (e) {}
+                wgWindow = popup;
+                globalThis.__coreboundWgWindow = popup;
+                popup.showAtLocation(panel.getRootView(), 17, 0, 0);
+            } catch (e) {
+                console.log("[world editor] open failed: " + e);
+                showResult("world editor FAILED", String(e));
+            }
+        }
+        function closeWorldEditor() {
+            try { if (wgWindow) wgWindow.dismiss(); } catch (e) {}
+            wgWindow = null;
+            globalThis.__coreboundWgWindow = null;
+        }
             buildStage = stg("register minimize listener");
+            const GUS_ROWS = ["......K..", ".....KWK.", ".....KWOK", ".K...KWK.", "KWKKKWWK.", "KWWWWWCK.", ".KCCCCCK.", "..KKKKK..", ".....O...", ".....OO.."];
+            const BUBBLE_SIZE = dp(54);
+            const BUBBLE_FILL = Color.parseColor("#FF2A2A2A");
+            const bubbleState = { view: null, lp: null, x: 0, y: 0, downX: 0, downY: 0, startX: 0, startY: 0, moved: false };
+            function gusBitmap() {
+                const Bitmap = Java.use("android.graphics.Bitmap");
+                const small = Bitmap.createBitmap(9, 10, Java.use("android.graphics.Bitmap$Config").ARGB_8888.value);
+                const pal = { K: Color.parseColor("#FF000000"), W: Color.parseColor("#FFFFFFFF"), O: Color.parseColor("#FFFFFFFF"), C: Color.parseColor("#FFBDBDBD") };
+                for (let r = 0; r < 10; r++) for (let c = 0; c < 9; c++) { const ch = GUS_ROWS[r].charAt(c); if (pal[ch] !== undefined) small.setPixel(c, r, pal[ch]); }
+                return Bitmap.createScaledBitmap(small, 90, 100, false);
+            }
+            function bubbleClamp(x, y) {
+                const b = floatBounds();
+                return { x: Math.max(0, Math.min(b.w - BUBBLE_SIZE, Math.round(x))), y: Math.max(0, Math.min(b.h - BUBBLE_SIZE, Math.round(y))) };
+            }
+            function saveBubble() {
+                const b = floatBounds();
+                loadUiStore().bubble = { x: bubbleState.x / b.w, y: bubbleState.y / b.h };
+                saveUiFoldState();
+            }
+            function setMinimized(min) {
+                if (min) {
+                    if (!bubbleState.view) makeBubble();
+                    const b = floatBounds(), p = bubbleClamp(bubbleState.x, bubbleState.y);
+                    bubbleState.x = p.x; bubbleState.y = p.y;
+                    bubbleState.lp.setMargins(p.x, p.y, 0, 0);
+                    bubbleState.view.setLayoutParams(bubbleState.lp);
+                    bubbleState.view.setVisibility(View.VISIBLE.value);
+                    panel.setVisibility(View.GONE.value);
+                } else {
+                    if (bubbleState.view) bubbleState.view.setVisibility(View.GONE.value);
+                    panel.setVisibility(View.VISIBLE.value);
+                }
+            }
+            function makeBubble() {
+                const holder = Java.use("android.widget.FrameLayout").$new(context);
+                const img = ImageView.$new(context);
+                img.setImageBitmap(gusBitmap());
+                img.setScaleType(ImageViewScaleType.FIT_CENTER.value);
+                const inner = dp(32);
+                holder.addView(img, FrameLayoutParams.$new(inner, inner, 17));
+                const cut = Math.round(BUBBLE_SIZE * 0.2929);
+                let shaped = false;
+                if (polyOk) {
+                    try {
+                        holder.setBackground(polyShape(BUBBLE_SIZE, BUBBLE_SIZE, cut, 0, BUBBLE_FILL, 0));
+                        holder.setForeground(polyShape(BUBBLE_SIZE, BUBBLE_SIZE, cut, BORDER_W / 2, C.accent, BORDER_W));
+                        shaped = true;
+                    } catch (e) { polyFail(e); }
+                }
+                if (!shaped) box(holder, BUBBLE_FILL, 6, C.accent);
+                const saved = loadUiStore().bubble, b = floatBounds();
+                const start = saved ? bubbleClamp(saved.x * b.w, saved.y * b.h) : bubbleClamp(b.w - BUBBLE_SIZE - dp(7), dp(10));
+                bubbleState.x = start.x; bubbleState.y = start.y;
+                bubbleState.lp = FrameLayoutParams.$new(BUBBLE_SIZE, BUBBLE_SIZE, 51);
+                bubbleState.lp.setMargins(start.x, start.y, 0, 0);
+                holder.setOnTouchListener(Java.registerClass({
+                    name: "com.corebound.BubbleTouch" + Date.now(),
+                    implements: [Java.use("android.view.View$OnTouchListener")],
+                    methods: {
+                        onTouch: function (view, event) {
+                            try {
+                                const act = event.getActionMasked(), rx = Number(event.getRawX()), ry = Number(event.getRawY());
+                                if (act === 0) { bubbleState.downX = rx; bubbleState.downY = ry; bubbleState.startX = bubbleState.x; bubbleState.startY = bubbleState.y; bubbleState.moved = false; return true; }
+                                if (act === 2) {
+                                    const dx = rx - bubbleState.downX, dy = ry - bubbleState.downY;
+                                    if (!bubbleState.moved && Math.abs(dx) + Math.abs(dy) > dp(8)) bubbleState.moved = true;
+                                    if (bubbleState.moved) {
+                                        const p = bubbleClamp(bubbleState.startX + dx, bubbleState.startY + dy);
+                                        bubbleState.x = p.x; bubbleState.y = p.y;
+                                        bubbleState.lp.setMargins(p.x, p.y, 0, 0);
+                                        view.setLayoutParams(bubbleState.lp);
+                                    }
+                                    return true;
+                                }
+                                if (act === 1) { if (bubbleState.moved) saveBubble(); else setMinimized(false); return true; }
+                                return true;
+                            } catch (e) { console.log("[menu] bubble touch failed: " + e); return false; }
+                        }
+                    }
+                }).$new());
+                holder.setVisibility(View.GONE.value);
+                context.addContentView(holder, bubbleState.lp);
+                bubbleState.view = holder;
+                globalThis.__coreboundBubble = holder;
+            }
             minimize.setOnClickListener(Java.registerClass({
                 name: "com.corebound.MenuMinimize" + Date.now(),
                 implements: [Java.use("android.view.View$OnClickListener")],
                 methods: {
                     onClick: function () {
-                        const hidden = contentArea.getVisibility() === View.GONE.value;
-                        if (hidden) {
-                            contentArea.setLayoutParams(params(-1, contentAreaExpandedHeight));
-                            contentArea.setVisibility(View.VISIBLE.value);
-                        } else {
-                            contentArea.setLayoutParams(params(-1, 0));
-                            contentArea.setVisibility(View.GONE.value);
-                        }
-                        panel.requestLayout();
-                        panel.invalidate();
+                        try { setMinimized(true); } catch (e) { console.log("[menu] minimize failed: " + e); }
                     }
                 }
             }).$new());
@@ -4704,6 +5191,8 @@ Java.perform(function () {
                             if (panel.getParent()) {
                                 Java.cast(panel.getParent(), ViewGroup).removeView(panel);
                             }
+                            removeBubble();
+                            closeWorldEditor();
                             globalThis.__coreboundMenu = null;
                         } catch (e) { console.log("[menu] close failed: " + e); }
                     }
@@ -4711,11 +5200,19 @@ Java.perform(function () {
             }).$new());
             buildStage = stg("attach menu to activity");
             const width = Math.min(dp(390), screenWidth - dp(14));
-            const layout = FrameLayoutParams.$new(width, -2, 53);
+            const layout = FrameLayoutParams.$new(width, -1, 53);
             layout.setMargins(dp(7), dp(10), dp(7), dp(7));
+            try { restyleSwitches(panel); } catch (e) { console.log("[menu] switch styling failed: " + e); }
             context.addContentView(panel, layout);
             globalThis.__coreboundMenu = panel;
             try { restoreFloats(); } catch (e) { console.log("[menu] float restore failed: " + e); }
+            try {
+                if (globalThis.__gooseAskFiles) {
+                    globalThis.__gooseAskFiles = false;
+                    fileAsked = true;
+                    if (!fileAccessState().ok) { setText(statusLabel, "files: " + requestFileAccess()); watchFileAccess(); }
+                }
+            } catch (e) {}
             
             profReport();
         } catch (e) {
@@ -4733,18 +5230,26 @@ function showUi() {
 
 function hideUi() {
     sendRpcCommand(`Java.perform(function () {
-        try {
-            const ViewGroup = Java.use("android.view.ViewGroup");
-            const panel = globalThis.__coreboundMenu;
-            if (panel && panel.getParent()) Java.cast(panel.getParent(), ViewGroup).removeView(panel);
-            globalThis.__coreboundMenu = null;
-            globalThis.__coreboundShowResult = null;
-            globalThis.__coreboundImportCaption = null;
-            globalThis.__coreboundFileList = null;
-            console.log("[menu] hidden.");
-        } catch (e) {
-            console.log("[menu] hide failed: " + e);
-        }
+        Java.scheduleOnMainThread(function () {
+            try {
+                const ViewGroup = Java.use("android.view.ViewGroup");
+                const panel = globalThis.__coreboundMenu;
+                if (panel && panel.getParent()) Java.cast(panel.getParent(), ViewGroup).removeView(panel);
+                const bubble = globalThis.__coreboundBubble;
+                if (bubble && bubble.getParent()) Java.cast(bubble.getParent(), ViewGroup).removeView(bubble);
+                globalThis.__coreboundBubble = null;
+                const wgWin = globalThis.__coreboundWgWindow;
+                globalThis.__coreboundWgWindow = null;
+                if (wgWin) { try { wgWin.dismiss(); } catch (e) {} }
+                globalThis.__coreboundMenu = null;
+                globalThis.__coreboundShowResult = null;
+                globalThis.__coreboundImportCaption = null;
+                globalThis.__coreboundFileList = null;
+                console.log("[menu] hidden.");
+            } catch (e) {
+                console.log("[menu] hide failed: " + e);
+            }
+        });
     });`);
 }
 globalThis.__coreboundToggleMenu = function () { if (globalThis.__coreboundMenu) hideUi(); else showUi(); };
@@ -5435,6 +5940,12 @@ function handleBridgeEvent(name, payload) {
         }
         if (line) logApplied(line, (payload && payload.key) || null);
         else if (payload && payload.key) sessionLog.delete(payload.key);
+        return;
+    }
+    if (name === "uiReload") {
+        uiRetryCount = 0;
+        clearTimeout(uiRetryTimer);
+        showUi();
         return;
     }
     if (name === "uiProfileRequest") {
@@ -7292,8 +7803,6 @@ Il2Cpp.perform(() => {
             return n;
         } catch (e) { return null; }
     }
-    // spawn(enemy, pos, arg, boost) gives boost + arg, so arg = wanted - boost; blank = natural (arg = X - Y)
-    // boost arg d = wanted rarity
     function visualBoostFor(wanted, base) { return base !== null && base > wanted ? base : wanted; }
     function resolveSpawnRarityArg(enemyObj, wanted) {
         const boost = lastSpawnBoostLevel !== null ? lastSpawnBoostLevel : 0;
@@ -8258,7 +8767,7 @@ Il2Cpp.perform(() => {
             } else { lastHullSeen = ""; }
         } catch (e) {}
     }
-    const LOOT_SYNC_ONLEAVE = false; // unwinding a managed exception through this return thunk kills the fuckass game bro
+    const LOOT_SYNC_ONLEAVE = false;
     const LOOT_SYNC = { installed: false, busy: false, hooks: [], checks: 0, fixes: 0, fails: 0, hookHits: 0, enemyHits: 0, lastFix: null, installReport: null };
     function lootTierHandleOf(edit) {
         try {
@@ -9111,7 +9620,6 @@ Il2Cpp.perform(() => {
             return { ok: false, error: String(err) };
         }
     }
-    // Gilded boost. UnlockManager.boostLevels[w] = selected level, completedBoostLevels[w] = highest unlocked (static byte[], world 0..6). option i of world w has rarity w + i, so Gilded (7) is level 7 - w; level 7 everywhere overflows eev() (IndexOutOfRange), cuz why the fuck not. BoostMenuManager.coc() builds slot i only if i <= highestCompletedWorld - selectedWorld, so Gilded needs highestCompletedWorld >= 7. Selecting a slot = coe(level) -> eeu(selectedWorld, level), byte write, coc is void.
     const GILDED = {
         rarity: 7,
         maxWorld: 6,
@@ -9119,7 +9627,7 @@ Il2Cpp.perform(() => {
         button: { enabled: false, installed: false, hookError: null, frame: 0, forced: 0, errLogged: 0 },
         lastBoost: null
     };
-    const GILDED_MENU_BUILD_METHOD = "coc"; // dump.cs BoostMenuManager.coc() RVA 0x353d238
+    const GILDED_MENU_BUILD_METHOD = "coc";
     const GILDED_PLAYMENU_REFRESH = ["dcy", "ddb"];
     const GILDED_MENU_CLOSE_METHOD = "cod";
     const GILDED_WORLD_NAMES = { scrapyard: 0, quarry: 1, city: 2, drains: 3, hollow: 4, workshop: 5, chasm: 6 };
@@ -9184,7 +9692,6 @@ Il2Cpp.perform(() => {
         };
     }
 
-    // Hooking coe is NOT safe (a managed exception through a hooked frame kills this fuckass game). watch boostLevels for the selected world reaching Gilded, then if the modal is still open run coe's tail steps (each in its own try/catch) and close it.
     function gildedWatchTick() {
         try {
             const o = GILDED.menu.openInfo;
@@ -9218,7 +9725,6 @@ Il2Cpp.perform(() => {
             (errs.length ? " Failing step(s): " + errs.join(" | ") : " (all steps ran clean)"));
     }
 
-    // ddb() (RVA 0x33c0d28, 2026-11 dump)
     const GILDED_PLAYMENU_BOOST_PANEL = "ddb";
     function installGildedButtonHook() {
         if (GILDED.button.installed) return { ok: true, alreadyInstalled: true };
@@ -9265,7 +9771,6 @@ Il2Cpp.perform(() => {
         }).catch((e) => console.log("[gilded-button] panel refresh failed: " + e));
     }
 
-    // Inferior boosts: WorldGenerator.currentBoostLevel (static byte +0x59) is read by 10 sites with ldrb, so a stored 255 means +255. Flipping bit 23 of each turns it into ldrsb. eev is REPLAAAACED by grv(w) + signed(level) clamped 0..7, not added. fyv gets negative levels clamped to 0 on entry. Valid level: -w .. 7-w. Fully reverted on disable.
     const INFERIOR = {
         enabled: false, patched: [], eevAddr: null, fyvListener: null, eesListener: null, fzaListener: null, fzaRebased: 0, lastSet: null, error: null,
         siteRvas: [0x3412184, 0x34125dc, 0x342651c, 0x34277fc, 0x3428d2c, 0x3469584, 0x346b554, 0x3470acc, 0x3470b3c, 0x349b4d8],
@@ -9279,7 +9784,6 @@ Il2Cpp.perform(() => {
         return "no 'ldr x?,[x?,#0xb8]' (static base load) within 6 instructions before";
     }
     function infWrite(addr, word) { Memory.patchCode(addr, 4, (code) => { code.writeU32(word); }); }
-    // Code patches outlive an agent reload (hooks don't): put the eev/ees/fyv shims back first, yes.
     const INF_LDRSB_59 = 0x39C16400;
     function infRevertStale() {
         if (INFERIOR.enabled) return 0;
@@ -9331,7 +9835,6 @@ Il2Cpp.perform(() => {
             INFERIOR.eesListener = Interceptor.attach(eesM.virtualAddress, {
                 onLeave(ret) { const v = ret.toInt32() & 0xff; if (v >= 0x80) ret.replace(ptr("0x" + ((v - 256) >>> 0).toString(16))); }
             });
-            // Loot rows: EnemyObject.fza(world, diff) builds lootTables[0..diff]; diff < 0 leaves NO rows and the loot roll throws (immortal ass enemy). for diff < 0 rebuild relative to ux.nyd: world = nyd, diff = 0.
             const fzaM = Main.class("EnemyObject").method("fza", 2);
             const nydField = Main.class("ux").field("nyd");
             INFERIOR.fzaListener = Interceptor.attach(fzaM.virtualAddress, {
@@ -9371,7 +9874,6 @@ Il2Cpp.perform(() => {
         try { if (INFERIOR.fzaListener) INFERIOR.fzaListener.detach(); } catch (e) {}
         INFERIOR.fzaListener = null;
         INFERIOR.enabled = false;
-        // an unpatched game reads a stored 255 as +255: rñeset negatives to the world default
         let reset = [];
         try {
             const bl = Main.class("UnlockManager").field("boostLevels").value;
@@ -9400,7 +9902,6 @@ Il2Cpp.perform(() => {
         return { ok: true, world: w, rarity, level, stored: Number(boostLevels.get(w)), note: "applies when the world is (re)entered; Play-menu panel updates after tapping the world again" };
     }
 
-    // Native Gilded slot: coc() runs with highestCompletedWorld raised to 7 (restored after) and completedBoostLevels[selectedWorld] raised, uhuh.
     function installGildedMenuHook() {
         if (GILDED.menu.installed) return { ok: true, alreadyInstalled: true };
         try {
@@ -13439,7 +13940,6 @@ void probeRestore (GumInvocationContext * ic)
         }
         return { floats: out, channels: fmt.ch, hz: fmt.hz };
     }
-    // AudioClip native layout (Unity 6000.3.22f1; native = u64 at managed+0x10): +0x28 freq, +0x2c channels, +0x38 length, +0x50 inline resource name, +0x78 offset, +0x80 size, the data is an FSB5 bank. fields are range-checked and the bytes must start with FSB5, so a changed layout errors instead of returning shit.
     const u64 = (a) => a.readU32() + a.add(4).readU32() * 4294967296;
     function asciiAt(p, max) {
         for (const n of [max, 32, 24, 16]) {
@@ -13450,7 +13950,6 @@ void probeRestore (GumInvocationContext * ic)
         }
         return null;
     }
-    // core::string at +0x50: byte +0x1f < 0x40 = inline (length 31 - byte), else +0x00 points to the text. It this lacks a zero terminator, size it by length / name shape.
     function nativeString(a) {
         const tag = a.add(0x1f).readU8(), inline = tag < 0x40;
         try { const t = asciiAt(inline ? a : a.readPointer(), 64); return t === null ? null : inline && tag <= 31 ? t.slice(0, 31 - tag) : t; } catch (e) { return null; }
@@ -13524,7 +14023,6 @@ void probeRestore (GumInvocationContext * ic)
         try { Object.assign(info, audioNativeInfo(clip)); info.samples = Math.round(info.length * info.frequency); } catch (e) { info.error = String(e.message || e); }
         return info;
     }
-    // The game's own FMOD decodes the FSB5 to PCM. Offsts are libunity's for build-id 5b854a108ea32aa0 (Unity 6000.3.22f1); build-id and the firs t 32 bytes of each function are checked, because if we dont, this is a s useful as shit. on mismatch EXPORT writes the raw .fsb (tools/fsb2wav.py).
     const FMOD_BUILD = "5b854a108ea32aa0";
     const FMOD_FN = {
         createSound: [0x1134b88, "ff0301d1f65701a9f60301aae1230091f44f02a9fd7b03a9fdc30091f30304aa", "int", ["pointer", "pointer", "int", "pointer", "pointer"]],
@@ -13540,7 +14038,7 @@ void probeRestore (GumInvocationContext * ic)
         soundWorker: [0x915bc4, "fd7bbaa9fc6f01a9fa6702a9f85f03a9f65704a9f44f05a9ff8309d15dd03bd5", "int", ["pointer", "pointer", "int", "pointer", "int", "pointer", "pointer"]],
         getSoundManager: [0x910b50, "fe0f1ff8b4daff97fe0741f8e7daff17fe0f1df8f65701a9f44f02a9f30300aa", "pointer", []],
         getAudioManager: [0x907624, "600080523536f117600080523736f117fe57bea9f44f01a9084440f914000291", "pointer", []]
-    }; // allat text son 😹
+    };
     const hex8 = (p, n) => Array.from(new Uint8Array(p.readByteArray(n))).map((b) => ("0" + b.toString(16)).slice(-2)).join("");
     let FMOD_API = null;
     function fmodApi() {
@@ -13621,7 +14119,6 @@ void probeRestore (GumInvocationContext * ic)
         return out.buffer;
     }
 
-    // IMPORT hooks the SoundManager worker (libunity+0x915bc4): for this clip's resource (offset + size) it receives FSB5 bank, then AudioClip::LoadSound rebuilds sound
     const IMPORT_OV = new Map();
     let IMPORT_HOOKED = false;
     const IMPORT_DIAG = { on: false, seen: [] };
@@ -13640,7 +14137,6 @@ void probeRestore (GumInvocationContext * ic)
         } });
         IMPORT_HOOKED = true;
     }
-    // SoundManager cache: head sm+0x20  (sentinel) / +0x28 (first node), node+8 next, node+0x10 instance; instance +0x98 StreamedResource, +0x38 mode, +0x84 flags, +0x90 (bit 0 = not shareable), +0xc refcount, checks 9out cache entry: +0x70 loaded bank, +0x78 sub-sound (the real audio). yes.
     function soundCheck(F, inst) {
         const r = {}, out = Memory.alloc(16);
         try { for (const off of [0x70, 0x78]) { const snd = inst.add(off).readPointer(), k = "+0x" + off.toString(16); if (snd.isNull()) { r[k] = null; continue; } out.writeU32(0); const rc = F.getLength(snd, out, 2); r[k] = rc === 0 ? out.readU32() + " samples" : "FMOD_RESULT " + rc; } } catch (e) { r.error = String(e.message || e); }
@@ -13706,7 +14202,6 @@ void probeRestore (GumInvocationContext * ic)
     function audioReload(F, clip, seconds, want) {
         const n = clip.handle.add(0x10).readPointer(), old = n.add(0x40).readPointer(), am = F.getAudioManager(), sm = F.getSoundManager();
         const diag = { audioDisabled: am.add(0x389).readU8(), soundManager: String(sm), oldInstance: String(old) };
-        // clip m_Sound (+0x40) is a per-clip handle, not the shared cache entry, why? i have no fucking idea. walk the cache; bit 0 of +0x90 makes lookups skip an entry, forcing a fresh sound through my hook.
         diag.cacheBefore = soundCacheDump(sm, want, F);
         for (const m of diag.cacheBefore.matching) { const e = ptr(m.instance); e.add(0x90).writeU8(e.add(0x90).readU8() | 1); }
         IMPORT_DIAG.on = true; IMPORT_DIAG.seen = [];
@@ -13718,7 +14213,6 @@ void probeRestore (GumInvocationContext * ic)
         return { replaced: !now.isNull() && !now.equals(old), diag };
     }
     const sameBytes = (ab, i16) => { const a = new Uint8Array(ab), b = new Uint8Array(i16.buffer, i16.byteOffset, i16.byteLength); if (a.length !== b.length) return false; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false; return true; };
-    // the game process can't touch /sdcard: the root host reads/writes files and trades base64 through these RPCs, i dont know why this is here knowing damn well 99% of yall domt have root, but whatever.0
     const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     function b64encode(buf) {
         const u = new Uint8Array(buf), parts = [];
@@ -18385,7 +18879,7 @@ void probeRestore (GumInvocationContext * ic)
         possessFire() {
             if (!NPC.active || !npcValid(NPC.comp)) return { ok: false, error: "not possessing anything" };
             try {
-                NPC.comp.method("xa", 0).invoke(); // old name: native attack entry not mapped for this build, i wont bother mappingnit either
+                NPC.comp.method("xa", 0).invoke();
                 return { ok: true };
             } catch (e) {
                 return { ok: false, error: "native attack method not mapped on this build (" + e + "). Ranged/hybrid puppets auto-fire through their own AI." };
@@ -19835,7 +20329,6 @@ void probeRestore (GumInvocationContext * ic)
             catch (e) { for (const l of chunk) console.log("[trace] " + l); }
         }
     }
-    // the browser is no longer sprites-only: spriteBrowse* names stay as aliases for older menus, and also becaus im tirdd and cant be bothered w8th changing the tabs goofy name
     rpc.exports.browse = rpc.exports.spriteBrowse; rpc.exports.browsePage = rpc.exports.spriteBrowsePage; rpc.exports.browseReal = rpc.exports.spriteBrowseReal; rpc.exports.browseSearch = rpc.exports.spriteSearch;
     rpc.exports.traceStart = function (spec) {
         spec = spec || {};
@@ -20020,6 +20513,7 @@ void probeRestore (GumInvocationContext * ic)
             }
             return out;
         }
+        const GUS_DUMP = false;
         function build() {
             const OMM = Main.class("OptionsMenuManager");
             const mgr = OMM.field("instance").value;
@@ -20048,13 +20542,45 @@ void probeRestore (GumInvocationContext * ic)
             };
             const srcGo = src.method("get_gameObject").invoke();
             const parent = srcGo.method("get_transform").invoke().method("get_parent").invoke();
-            const rect = (tr) => { try { const p = tr.method("get_anchoredPosition").invoke(), s = tr.method("get_sizeDelta").invoke(); return Math.round(p.field("x").value) + "," + Math.round(p.field("y").value) + " " + Math.round(s.field("x").value) + "x" + Math.round(s.field("y").value); } catch (e) { return "?"; } };
             const goName = (g) => { try { return String(g.method("get_name").invoke().content); } catch (e) { return "?"; } };
             const parentGo = parent.method("get_gameObject").invoke();
             let layout = null;
             try { const lg = getOne.bind(parentGo).invoke(findClass("UnityEngine.UI.LayoutGroup").type.object); if (!lg.isNull()) layout = lg.class.name; } catch (e) {}
-            glog("settings tab parent " + goName(parentGo) + " layout=" + (layout || "none") + " rect " + rect(parent));
-            for (let i = 0, n = parent.method("get_childCount").invoke(); i < n; i++) { const ch = parent.method("GetChild", 1).invoke(i); glog("  child " + goName(ch.method("get_gameObject").invoke()) + " " + rect(ch)); }
+            const nameOf = (o) => { try { return String(o.method("get_name").invoke().content); } catch (e) { return "?"; } };
+            const dumpMenu = () => {
+                const label = (tr) => { const go = tr.method("get_gameObject").invoke(); return nameOf(go) + (go.method("get_activeSelf").invoke() ? "" : " (inactive)"); };
+                const kids = (tr) => { const out = []; for (let i = 0, n = tr.method("get_childCount").invoke(); i < n; i++) out.push(tr.method("GetChild", 1).invoke(i)); return out; };
+                const tabs = parent.method("get_parent").invoke().method("get_parent").invoke();
+                glog("[dump] tabs: " + kids(tabs).map(label).join(" | "));
+                let top = parent;
+                for (let hops = 0; hops < 8; hops++) {
+                    const up = top.method("get_parent").invoke();
+                    if (up.isNull()) break;
+                    top = up;
+                    if (label(top) === "MenuCanvas") break;
+                }
+                glog("[dump] canvas " + label(top) + ": " + kids(top).map(label).join(" | "));
+                const hits = []; let seen = 0;
+                const walk = (tr, path) => {
+                    if (seen++ > 8000) return;
+                    const here = path + "/" + label(tr);
+                    if (/changelog/i.test(label(tr))) hits.push([tr, here]);
+                    kids(tr).forEach((c) => walk(c, here));
+                };
+                walk(top, "");
+                glog("[dump] scanned " + seen + " objects, " + hits.length + " named changelog");
+                hits.slice(0, 6).forEach((h, i) => glog("[dump] match " + i + ": " + h[1]));
+                const tree = (tr, depth, indent) => { glog("[dump] " + indent + label(tr)); if (depth > 0) kids(tr).forEach((c) => tree(c, depth - 1, indent + "  ")); };
+                if (hits.length) {
+                    tree(hits[0][0], 3, "");
+                    try {
+                        const comps = GO.methods.find((m) => m.name === "GetComponents" && m.parameterCount === 1 && !m.isGeneric);
+                        const list = comps.bind(hits[0][0].method("get_gameObject").invoke()).invoke(findClass("UnityEngine.MonoBehaviour").type.object);
+                        const names = []; for (let i = 0; i < list.length; i++) names.push(list.get(i).class.name);
+                        glog("[dump] scripts on the first match: " + names.join(", "));
+                    } catch (e) { glog("[dump] scripts lookup failed: " + e); }
+                }
+            };
             const clone = cloneUnder(srcGo, parent);
             try {
                 clone.method("set_name", 1).invoke(Il2Cpp.string("GoosePatchTile"));
@@ -20072,6 +20598,7 @@ void probeRestore (GumInvocationContext * ic)
                 ev.method("RemoveAllListeners").invoke();
                 try { for (let i = 0, n = ev.method("GetPersistentEventCount").invoke(); i < n; i++) ev.method("SetPersistentListenerState", 2).invoke(i, 0); } catch (e) {}
                 const del = Il2Cpp.delegate(findClass("UnityEngine.Events.UnityAction"), () => {
+                    if (!globalThis.__coreboundMenu) globalThis.__gooseAskFiles = true;
                     setImmediate(() => { try { if (globalThis.__coreboundToggleMenu) globalThis.__coreboundToggleMenu(); } catch (e) { glog("menu toggle failed: " + e); } });
                 });
                 keep.push(del);
@@ -20090,11 +20617,37 @@ void probeRestore (GumInvocationContext * ic)
                 if (!painted) glog("no icon image found in the cloned tile, label and click only");
                 if (!layout) {
                     const pos = (b) => b.method("get_gameObject").invoke().method("get_transform").invoke().method("get_anchoredPosition").invoke();
-                    const a = pos(mgr.field("changelogButton").value), b = pos(mgr.field("settingsButton").value);
-                    const tr = clone.method("get_transform").invoke();
-                    tr.method("set_anchoredPosition", 1).invoke(makeVector2(a.field("x").value + (a.field("x").value - b.field("x").value), a.field("y").value + (a.field("y").value - b.field("y").value)));
+                    const settings = pos(mgr.field("settingsButton").value), changelog = pos(mgr.field("changelogButton").value), social = pos(src);
+                    const column = social.field("x").value - changelog.field("x").value;
+                    const SIDE = -1;
+                    const x = settings.field("x").value + (SIDE < 0 ? -column : 2 * column);
+                    const tileTr = clone.method("get_transform").invoke();
+                    tileTr.method("set_anchoredPosition", 1).invoke(makeVector2(x, settings.field("y").value));
+                    if (SIDE < 0) {
+                        try {
+                            const size = tileTr.method("get_sizeDelta").invoke(), w = size.field("x").value, h = size.field("y").value;
+                            const pad = Math.abs(column) - w;
+                            const left = x - w / 2 - pad, right = settings.field("x").value - w / 2 + w * 0.2;
+                            const frame = getOne.bind(parentGo).invoke(IMG.type.object);
+                            if (frame.isNull()) throw new Error("container has no Image");
+                            const bg = GO.alloc();
+                            bg.method(".ctor", 1).invoke(Il2Cpp.string("GoosePatchTileBg"));
+                            bg.method("AddComponent", 1).invoke(findClass("UnityEngine.RectTransform").type.object);
+                            const img = bg.method("AddComponent", 1).invoke(IMG.type.object);
+                            const bgTr = bg.method("get_transform").invoke();
+                            try { bgTr.method("SetParent", 2).invoke(parent, false); } catch (e) { bgTr.method("set_parent", 1).invoke(parent); }
+                            bgTr.method("SetAsFirstSibling").invoke();
+                            for (const n of ["anchorMin", "anchorMax"]) bgTr.method("set_" + n, 1).invoke(tileTr.method("get_" + n).invoke());
+                            bgTr.method("set_pivot", 1).invoke(makeVector2(0.5, 0.5));
+                            bgTr.method("set_sizeDelta", 1).invoke(makeVector2(right - left, h + 2 * pad));
+                            bgTr.method("set_anchoredPosition", 1).invoke(makeVector2((left + right) / 2, settings.field("y").value));
+                            for (const n of ["sprite", "type", "color", "pixelsPerUnitMultiplier", "fillCenter"]) { try { img.method("set_" + n, 1).invoke(frame.method("get_" + n).invoke()); } catch (e) {} }
+                            img.method("set_raycastTarget", 1).invoke(false);
+                        } catch (e) { glog("tile backdrop failed: " + e); }
+                    }
                 }
                 glog("tile added (icon on " + (painted || "none") + ")");
+                if (GUS_DUMP) { try { dumpMenu(); } catch (e) { glog("menu dump failed: " + e); } }
             } catch (e) {
                 try { OBJ.methods.find((m) => m.name === "Destroy" && m.parameterCount === 1).invoke(clone); } catch (e2) {}
                 throw e;
