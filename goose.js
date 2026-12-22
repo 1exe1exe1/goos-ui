@@ -5,6 +5,11 @@ globalThis.CB_OPTS = { cxaThrowHook: false, traceHooks: false };
 globalThis.__CB_CLASS_INIT = "static";
 const OVERRIDES_FILE = "mod-overrides.json";
 const SPRITE_DIR = "/sdcard/Pictures";
+const CB_PICTURES_DIR = SPRITE_DIR + "/corebound";
+const CB_CACHE_DIR = CB_PICTURES_DIR + "/cache";
+const CB_ATLAS_DIR = CB_PICTURES_DIR + "/atlas";
+const CB_EXPORT_DIR = CB_PICTURES_DIR + "/export";
+const CB_AUDIO_DIR = "/sdcard/Audio/corebound";
 const BRIDGE_TIMEOUT_MS = 8000;
 
 function jv(fn) {
@@ -1602,6 +1607,48 @@ Java.perform(function () {
             try { fos.write(byteArray); }
             finally { try { fos.close(); } catch (e) {} }
         }
+        const CB_CACHE = "${CB_CACHE_DIR}";
+        const CB_TAG_OK = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-";
+        let cbGameVersion = null, cbCachePruned = false;
+        function cbTag(s) {
+            const t = String(s);
+            let o = "";
+            for (let i = 0; i < t.length; i++) o += CB_TAG_OK.indexOf(t.charAt(i)) >= 0 ? t.charAt(i) : "_";
+            return o.length > 70 ? o.slice(o.length - 70) : o;
+        }
+        function cbRegionTag(region) {
+            return region ? Math.round(region.x) + "_" + Math.round(region.y) + "_" + Math.round(region.width) + "_" + Math.round(region.height) : "full";
+        }
+        function cbWithVersion(cb) {
+            if (cbGameVersion) { cb(cbGameVersion); return; }
+            Promise.resolve(rpc.exports.getGameVersion()).then(function (v) {
+                cbGameVersion = cbTag(v || "unknown");
+                Java.perform(function () { cb(cbGameVersion); });
+            }).catch(function (e) { console.log("[preview] failed: " + e); cbGameVersion = cbGameVersion || "unknown"; Java.perform(function () { cb(cbGameVersion); }); });
+        }
+        function cbCacheFile(ver, pathVal, region) {
+            return CB_CACHE + "/v" + ver + "__" + cbTag(pathVal) + "__" + cbRegionTag(region) + ".png";
+        }
+        function cbPruneCache(ver) {
+            if (cbCachePruned) return;
+            cbCachePruned = true;
+            try {
+                const kids = JFile.$new(JString.$new(CB_CACHE)).listFiles();
+                if (!kids) return;
+                for (let i = 0; i < kids.length; i++) {
+                    const nm = String(kids[i].getName());
+                    if (nm.indexOf("v" + ver + "__") !== 0) { try { kids[i].delete(); } catch (e) {} }
+                }
+            } catch (e) {}
+        }
+        function cbClearCache() {
+            let n = 0;
+            try {
+                const kids = JFile.$new(JString.$new(CB_CACHE)).listFiles();
+                if (kids) for (let i = 0; i < kids.length; i++) { try { if (kids[i].delete()) n++; } catch (e) {} }
+            } catch (e) {}
+            return n;
+        }
         function javaDirEntries(dirStr) {
             let children = null;
             try { children = JFile.$new(JString.$new(dirStr)).listFiles(); } catch (e) {}
@@ -1624,6 +1671,203 @@ Java.perform(function () {
                 });
             } catch (e) {}
         };
+        let mediaOverlay = null, mediaOnClose = null, mediaTimer = null;
+        const tapFns = new Map(), dragFns = new Map();
+        let tapClass = null, dragClass = null, runClasses = {}, mediaFit = null, mediaTick = null;
+        const onTap = function (view, fn) {
+            if (!tapClass) tapClass = Java.registerClass({
+                name: "com.corebound.MediaTap" + Date.now(),
+                implements: [Java.use("android.view.View$OnClickListener")],
+                methods: { onClick: function (v) { try { const f = tapFns.get(String(v.hashCode())); if (f) f(); } catch (e) { console.log("[media] tap failed: " + e); } } }
+            }).$new();
+            tapFns.set(String(view.hashCode()), fn);
+            view.setClickable(true);
+            view.setOnClickListener(tapClass);
+        };
+        const onDrag = function (view, fn) {
+            if (!dragClass) dragClass = Java.registerClass({
+                name: "com.corebound.MediaDrag" + Date.now(),
+                implements: [Java.use("android.view.View$OnTouchListener")],
+                methods: { onTouch: function (v, ev) { try { const f = dragFns.get(String(v.hashCode())); if (f) f(v, ev); } catch (e) { console.log("[media] touch failed: " + e); } return true; } }
+            }).$new();
+            dragFns.set(String(view.hashCode()), fn);
+            view.setOnTouchListener(dragClass);
+        };
+        function runner(kind, call) {
+            if (!runClasses[kind]) runClasses[kind] = Java.registerClass({
+                name: "com.corebound.Media" + kind + Date.now(),
+                implements: [Java.use("java.lang.Runnable")],
+                methods: { run: function () { try { call(); } catch (e) { console.log("[media] " + kind + " failed: " + e); } } }
+            }).$new();
+            return runClasses[kind];
+        }
+        function closeMedia() {
+            const ov = mediaOverlay, done = mediaOnClose;
+            mediaOverlay = null; mediaOnClose = null; mediaFit = null;
+            if (done) try { done(); } catch (e) {}
+            if (ov) try { Java.cast(ov.getParent(), ViewGroup).removeView(ov); } catch (e) {}
+        }
+        function openMedia(title, fullHeight) {
+            closeMedia();
+            const ov = Java.use("android.widget.FrameLayout").$new(context);
+            ov.setBackgroundColor(Color.argb(215, 0, 0, 0));
+            ov.setClickable(true);
+            const card = LinearLayout.$new(context);
+            card.setOrientation(LinearLayout.VERTICAL.value);
+            box(card, C.panel, 3, C.border);
+            padding(card, 6, 6, 6, 6);
+            const head = row(card);
+            const name = label(title, 10, C.accent);
+            name.setSingleLine(false);
+            head.addView(name, params(0, -2, 1));
+            const x = action("CLOSE", "media.close", C.muted);
+            onTap(x, closeMedia);
+            head.addView(x, params(dp(64), dp(34)));
+            const lp = FrameLayoutParams.$new(-1, fullHeight ? -1 : -2, 17);
+            lp.setMargins(dp(8), dp(12), dp(8), dp(12));
+            ov.addView(card, lp);
+            context.addContentView(ov, FrameLayoutParams.$new(-1, -1));
+            mediaOverlay = ov;
+            return card;
+        }
+        function mediaButton(bar, caption, fn) {
+            const b = action(caption, "media.button", C.accent);
+            onTap(b, fn);
+            bar.addView(b, margins(params(0, dp(38), 1), 2, 0, 2, 0));
+            return b;
+        }
+
+        function showImageViewer(bitmap, title) {
+            const card = openMedia(title, true);
+            const stage = Java.use("android.widget.FrameLayout").$new(context);
+            box(stage, C.field, 3, C.border);
+            const img = ImageView.$new(context);
+            img.setImageBitmap(bitmap);
+            try { Java.cast(img.getDrawable(), Java.use("android.graphics.drawable.BitmapDrawable")).setFilterBitmap(false); } catch (e) {}
+            img.setScaleType(ImageViewScaleType.MATRIX.value);
+            stage.addView(img, FrameLayoutParams.$new(-1, -1));
+            card.addView(stage, params(-1, 0, 1));
+            const info = label("", 10, C.muted);
+            card.addView(info, params(-1, -2));
+            const matrix = Java.use("android.graphics.Matrix").$new();
+            const bw = Number(bitmap.getWidth()), bh = Number(bitmap.getHeight());
+            let s = 1, tx = 0, ty = 0, fit = 1, lastX = 0, lastY = 0, lastSpan = 0;
+            const draw = function () {
+                const w = Number(stage.getWidth()), h = Number(stage.getHeight());
+                tx = Math.max(48 - bw * s, Math.min(w - 48, tx));
+                ty = Math.max(48 - bh * s, Math.min(h - 48, ty));
+                matrix.reset();
+                matrix.setScale(s, s);
+                matrix.postTranslate(tx, ty);
+                img.setImageMatrix(matrix);
+                img.invalidate();
+                setText(info, bw + "x" + bh + "  |  " + Math.round(s * 100) + "%");
+            };
+            const reset = function () {
+                const w = Number(stage.getWidth()), h = Number(stage.getHeight());
+                if (!w || !h) return;
+                fit = s = Math.min(w / bw, h / bh);
+                tx = (w - bw * s) / 2; ty = (h - bh * s) / 2;
+                draw();
+            };
+            const zoomAt = function (factor, cx, cy) {
+                const next = Math.max(fit / 2, Math.min(Math.max(fit * 4, 64), s * factor));
+                tx = cx - (cx - tx) * next / s;
+                ty = cy - (cy - ty) * next / s;
+                s = next;
+                draw();
+            };
+            const zoomCenter = function (f) { zoomAt(f, Number(stage.getWidth()) / 2, Number(stage.getHeight()) / 2); };
+            onDrag(stage, function (v, ev) {
+                const act = ev.getActionMasked(), n = ev.getPointerCount();
+                const skip = act === 6 ? ev.getActionIndex() : -1;
+                let cx = 0, cy = 0, used = 0;
+                const xs = [], ys = [];
+                for (let i = 0; i < n; i++) {
+                    if (i === skip) continue;
+                    const px = Number(ev.getX(i)), py = Number(ev.getY(i));
+                    xs.push(px); ys.push(py); cx += px; cy += py; used++;
+                }
+                cx /= used; cy /= used;
+                const span = used > 1 ? Math.hypot(xs[0] - xs[1], ys[0] - ys[1]) : 0;
+                if (act === 2) {
+                    tx += cx - lastX; ty += cy - lastY;
+                    if (span > 0 && lastSpan > 0) zoomAt(span / lastSpan, cx, cy); else draw();
+                }
+                lastX = cx; lastY = cy; lastSpan = span;
+            });
+            const bar = row(card);
+            mediaButton(bar, "ZOOM -", function () { zoomCenter(0.8); });
+            mediaButton(bar, "ZOOM +", function () { zoomCenter(1.25); });
+            mediaButton(bar, "RESET", reset);
+            mediaFit = reset;
+            stage.post(runner("Fit", function () { if (mediaFit) mediaFit(); }));
+        }
+        function makeViewable(imageView, title) {
+            onTap(imageView, function () {
+                const d = imageView.getDrawable();
+                if (!d) return;
+                showImageViewer(Java.cast(d, Java.use("android.graphics.drawable.BitmapDrawable")).getBitmap(), title);
+            });
+        }
+
+        function showAudioPlayer(clipPath) {
+            const card = openMedia(clipPath, false);
+            const info = label("loading...", 12, C.accent);
+            info.setSingleLine(false);
+            padding(info, 4, 10, 4, 10);
+            card.addView(info, params(-1, -2));
+            const track = Java.use("android.widget.FrameLayout").$new(context);
+            box(track, C.field, 3, C.border);
+            const fill = View.$new(context);
+            fill.setBackgroundColor(C.hot);
+            track.addView(fill, FrameLayoutParams.$new(0, -1));
+            card.addView(track, params(-1, dp(44)));
+            const bar = row(card);
+            let length = 0, pos = 0, startedAt = 0, playing = false, busy = false;
+            const now = function () { return playing ? Math.min(length, pos + (Date.now() - startedAt) / 1000) : pos; };
+            const clock = function (t) { const m = Math.floor(t / 60), sec = t - m * 60; return m + ":" + (sec < 10 ? "0" : "") + sec.toFixed(1); };
+            let playButton = null;
+            const paint = function () {
+                const t = now();
+                const lp = fill.getLayoutParams();
+                Java.cast(lp, FrameLayoutParams).width.value = length ? Math.round(Number(track.getWidth()) * t / length) : 0;
+                fill.setLayoutParams(lp);
+                setText(info, clock(t) + " / " + clock(length));
+                setText(playButton, playing ? "pause" : "play");
+            };
+            const play = function (from) {
+                if (busy) return;
+                busy = true;
+                Promise.resolve(rpc.exports.audioPlay(clipPath, 1, from)).then(function (r) {
+                    Java.scheduleOnMainThread(function () {
+                        busy = false;
+                        if (!mediaOverlay || !card.getParent()) { rpc.exports.audioStop(); return; }
+                        if (!r || !r.ok) { setText(info, "can't play - " + ((r && r.error) || "no response")); return; }
+                        length = Number(r.length) || 0; pos = from; startedAt = Date.now(); playing = true;
+                        paint();
+                    });
+                }).catch(function (e) { Java.scheduleOnMainThread(function () { busy = false; setText(info, "can't play - " + e); }); });
+            };
+            const pause = function () { pos = now(); playing = false; rpc.exports.audioStop(); paint(); };
+            playButton = mediaButton(bar, "PLAY", function () { if (playing) pause(); else play(pos >= length ? 0 : pos); });
+            mediaButton(bar, "STOP", function () { pause(); pos = 0; paint(); });
+            onDrag(track, function (v, ev) {
+                if (ev.getActionMasked() !== 1 || !length || busy) return;
+                const at = Math.max(0, Math.min(0.999, Number(ev.getX()) / Number(v.getWidth()))) * length;
+                if (playing) { pause(); pos = at; paint(); } else play(at);
+            });
+            const handler = Java.use("android.os.Handler").$new(Java.use("android.os.Looper").getMainLooper());
+            mediaTimer = runner("Tick", function () { if (mediaTick) mediaTick(); });
+            mediaTick = function () {
+                if (playing) { if (now() >= length) { pause(); pos = length; } paint(); }
+                handler.postDelayed(mediaTimer, 100);
+            };
+            handler.postDelayed(mediaTimer, 100);
+            mediaOnClose = function () { mediaTick = null; handler.removeCallbacks(mediaTimer); playing = false; rpc.exports.audioStop(); };
+            play(0);
+        }
+
         let spriteBrowserRowListener = null;
         let spriteBrowserList = null;
         let spriteBrowserPopup = null;
@@ -2744,6 +2988,16 @@ Java.perform(function () {
             const sandboxKillRow = row(sandbox);
             sandboxKillRow.addView(action("KILL ALL TRACKED", "sandbox.killall", C.danger), params(0, dp(34), 1));
             sandboxKillRow.addView(action("KILL ONE", "sandbox.killone", C.accent), margins(params(0, dp(34), 1), 4, 0, 0, 0));
+            let sbMode = "enemy";
+            let bulletFollow = true;
+            let bulletOverrideOn = false;
+            const sbCatRow = row(sandbox);
+            const sbCatEnemy = action("[ENEMY]", "sb.cat.enemy", C.accent);
+            const sbCatGround = action("GROUND", "sb.cat.ground", C.muted);
+            const sbCatBullet = action("BULLET", "sb.cat.bullet", C.muted);
+            sbCatRow.addView(sbCatEnemy, margins(params(0, dp(30), 1), 0, 0, 3, 0));
+            sbCatRow.addView(sbCatGround, margins(params(0, dp(30), 1), 0, 0, 3, 0));
+            sbCatRow.addView(sbCatBullet, params(0, dp(30), 1));
             const sandboxName = input("enemies/Box, proxyEnemies/Broken Scraplash, or id:hanging_mine", 1);
             const sandboxNameRow = row(sandbox);
             sandboxNameRow.addView(sandboxName.view, sandboxName.lp);
@@ -2754,6 +3008,55 @@ Java.perform(function () {
             sandboxTeamRow.addView(sandboxTeam.view, sandboxTeam.lp);
             const sandboxOffset = input("Offset x,y (e.g. 4,0 = 4 right)", 1);
             sandboxTeamRow.addView(sandboxOffset.view, sandboxOffset.lp);
+            const bulletRow1 = row(sandbox);
+            const bulletDamage = input("Damage (blank = its own)", 1);
+            const bulletSpeed = input("Speed (orbit: deg/s)", 1);
+            const bulletRange = input("Range (orbit: radius)", 1);
+            bulletRow1.addView(bulletDamage.view, bulletDamage.lp);
+            bulletRow1.addView(bulletSpeed.view, bulletSpeed.lp);
+            bulletRow1.addView(bulletRange.view, bulletRange.lp);
+            let bulletCollide = true;
+            let bulletOrbit = false;
+            let bulletAi = true;
+            const bulletRow3 = row(sandbox);
+            const bulletGravity = input("Gravity (blank = 0)", 1);
+            const bulletCollideBtn = action("COLLIDE: ON", "bullet.collide", C.accent);
+            const bulletOrbitBtn = action("ORBIT: OFF", "bullet.orbit", C.muted);
+            const bulletAiBtn = action("AI: ON", "bullet.ai", C.accent);
+            bulletRow3.addView(bulletGravity.view, bulletGravity.lp);
+            bulletRow3.addView(bulletCollideBtn, margins(params(dp(88), dp(34)), 0, 0, 3, 0));
+            bulletRow3.addView(bulletOrbitBtn, margins(params(dp(78), dp(34)), 0, 0, 3, 0));
+            bulletRow3.addView(bulletAiBtn, params(dp(56), dp(34)));
+            bulletAiBtn.setVisibility(8);
+            const bulletRow2 = row(sandbox);
+            const bulletAngle = input("Angle (fixed)", 1);
+            const bulletAimBtn = action("AIM: TURRETS", "bullet.aim", C.accent);
+            const bulletOverBtn = action("OVERRIDE: OFF", "bullet.override", C.muted);
+            bulletRow2.addView(bulletAimBtn, margins(params(0, dp(34), 1), 0, 0, 3, 0));
+            bulletRow2.addView(bulletOverBtn, margins(params(0, dp(34), 1), 0, 0, 3, 0));
+            bulletRow2.addView(bulletAngle.view, bulletAngle.lp);
+            const bulletRow4 = row(sandbox);
+            const bulletLife = input("Time s (0 = forever)", 1);
+            const bulletDroneSec = input("Drone follow s (3)", 1);
+            const bulletProbeBtn = action("PROBE", "bullet.probe", C.muted);
+            bulletRow4.addView(bulletLife.view, bulletLife.lp);
+            bulletRow4.addView(bulletDroneSec.view, bulletDroneSec.lp);
+            bulletRow4.addView(bulletProbeBtn, params(dp(64), dp(34)));
+            const blockRow = row(sandbox);
+            const blockScaleX = input("Length / scale X", 1);
+            const blockScaleY = input("Height / scale Y", 1);
+            const blockAngle = input("Angle", 1);
+            blockRow.addView(blockScaleX.view, blockScaleX.lp);
+            blockRow.addView(blockScaleY.view, blockScaleY.lp);
+            blockRow.addView(blockAngle.view, blockAngle.lp);
+            const groundRow = row(sandbox);
+            groundRow.addView(action("CLEAR SPAWNED BLOCKS", "ground.clear", C.danger), params(0, dp(34), 1));
+            bulletRow1.setVisibility(8);
+            bulletRow2.setVisibility(8);
+            bulletRow3.setVisibility(8);
+            bulletRow4.setVisibility(8);
+            blockRow.setVisibility(8);
+            groundRow.setVisibility(8);
             const sandboxTargetsSameTeam = Switch.$new(context);
             setText(sandboxTargetsSameTeam, "target same team");
             ts(sandboxTargetsSameTeam, 11);
@@ -2779,6 +3082,61 @@ Java.perform(function () {
             sandboxAiDisabled.setTextColor(C.text);
             sandboxAiDisabled.setChecked(false);
             sandbox.addView(sandboxAiDisabled, margins(params(-1, -2), 0, 0, 0, 3));
+            function setSbMode(m) {
+                sbMode = m;
+                const vis = function (v, on) { v.setVisibility(on ? 0 : 8); };
+                vis(sandboxTargetsSameTeam, m === "enemy");
+                vis(sandboxStatsRow, m === "enemy");
+                vis(sandboxStatsRow2, m === "enemy");
+                vis(sandboxAiDisabled, m === "enemy");
+                vis(sandboxTeam.view, m !== "ground");
+                vis(bulletRow1, m === "bullet");
+                vis(bulletRow2, m === "bullet");
+                vis(bulletRow3, m === "bullet");
+                vis(bulletRow4, m === "bullet");
+                vis(blockRow, m === "ground");
+                vis(groundRow, m === "ground");
+                setText(sbCatEnemy, m === "enemy" ? "[enemy]" : "enemy");
+                setText(sbCatGround, m === "ground" ? "[ground]" : "ground");
+                setText(sbCatBullet, m === "bullet" ? "[bullet]" : "bullet");
+                try {
+                    sandboxName.view.setHint(m === "ground" ? "block name (BROWSE): Loadstrider, MagmaPlatform, HangingMine..." : (m === "bullet" ? "bullet name (BROWSE): AmpBullet, MortarBomb..." : "enemies/Box, proxyEnemies/Broken Scraplash, or id:hanging_mine"));
+                } catch (e) {}
+            }
+            function refreshBulletToggles() {
+                setText(bulletCollideBtn, bulletCollide ? "collide: on" : "collide: off");
+                setText(bulletOrbitBtn, bulletOrbit ? "orbit: on" : "orbit: off");
+                setText(bulletAiBtn, bulletAi ? "ai: on" : "ai: off");
+            }
+            function fillBulletDefaults(name) {
+                Promise.resolve(rpc.exports.getBulletDefaults(name)).then(function (d) {
+                    Java.scheduleOnMainThread(function () {
+                        if (!d || d.ok === false) { showResult("bullet defaults", d); return; }
+                        const num = function (v) { return v === undefined || v === null ? "" : String(v); };
+                        setEditableText(bulletDamage.view, num(d.damage));
+                        setEditableText(bulletGravity.view, d.gravity ? num(d.gravity) : "");
+                        setEditableText(bulletSpeed.view, num(d.speed));
+                        setEditableText(bulletRange.view, num(d.range));
+                        bulletCollide = true;
+                        bulletOrbit = !!d.orbits;
+                        bulletAi = true;
+                        bulletAiBtn.setVisibility(d.isBomb ? 0 : 8);
+                        refreshBulletToggles();
+                        showResult("bullet defaults", { bullet: d.name, class: d.cls, damage: d.damage, gravity: d.gravity, orbits: !!d.orbits, bomb: !!d.isBomb });
+                    });
+                }).catch(function (e) { Java.scheduleOnMainThread(function () { showResult("bullet defaults FAILED", String(e)); }); });
+            }
+            function fillBlockDefaults(name) {
+                Promise.resolve(rpc.exports.getBlockDefaults(name)).then(function (d) {
+                    Java.scheduleOnMainThread(function () {
+                        if (!d || d.ok === false) return;
+                        const num = function (v) { return v === undefined || v === null ? "" : String(v); };
+                        setEditableText(blockScaleX.view, num(d.scaleX));
+                        setEditableText(blockScaleY.view, num(d.scaleY));
+                        setEditableText(blockAngle.view, "");
+                    });
+                }).catch(function (e) {});
+            }
             body.addView(sandbox, margins(params(-1, -2), 0, 0, 0, 8));
             buildStage = stg("create control controls");
             const control = section("CONTROL", "Possession & enemy-vs-enemy");
@@ -2850,6 +3208,12 @@ Java.perform(function () {
             npcGate.setChecked(true);
             npc.addView(npcGate, margins(params(-1, -2), 0, 0, 0, 3));
             body.addView(npc, margins(params(-1, -2), 0, 0, 0, 8));
+            const blk = section("BLOCKS & BULLETS", "Probe what the Blocks and Bullets atlas sprites belong to (moving crates, platforms, bullets...)");
+            const blkRow = row(blk);
+            const blkFilter = input("filter (optional): moving_crate, bullet_...", 1);
+            blkRow.addView(blkFilter.view, blkFilter.lp);
+            blkRow.addView(action("PROBE", "blocks.probe", C.muted), params(dp(66), dp(36)));
+            body.addView(blk, margins(params(-1, -2), 0, 0, 0, 8));
             let npcSuppressToggle = false;
             function npcOptionsPayload() {
                 return {
@@ -2896,6 +3260,7 @@ Java.perform(function () {
                 wrap.setOrientation(LinearLayout.VERTICAL.value);
                 wrap.addView(cap, params(-1, -2));
                 r.addView(wrap, params(0, dp(110), 1));
+                makeViewable(img, "image viewer");
                 return { row: r, image: img, caption: cap };
             };
             const makeModeArea = function () {
@@ -2907,8 +3272,10 @@ Java.perform(function () {
             const previewArea = makeModeArea();
             const previewParts = makeImageRow(previewArea, "");
             const spritePreviewRow = previewParts.row, spritePreview = previewParts.image, spriteCaption = previewParts.caption;
+            const previewCacheRow = row(previewArea);
+            previewCacheRow.addView(action("CLEAR PREVIEW CACHE", "sprite.cacheclear", C.muted), params(-1, dp(30)));
             const exportArea = makeModeArea();
-            const exportPath = input("${SPRITE_DIR}/sprite-export.png  (or a folder)", 1);
+            const exportPath = input("blank = auto-named in ${CB_EXPORT_DIR}  (or a file / folder path)", 1);
             const exportPathRow = row(exportArea);
             exportPathRow.addView(exportPath.view, exportPath.lp);
             const exportParts = makeImageRow(exportArea, "");
@@ -4154,6 +4521,62 @@ Java.perform(function () {
                                 }).catch(function (e) {
                                     Java.scheduleOnMainThread(function () { showResult("crate spawn FAILED", String(e)); });
                                 });
+                            } else if (tag === "sb.cat.enemy") {
+                                setSbMode("enemy");
+                            } else if (tag === "sb.cat.ground") {
+                                setSbMode("ground");
+                            } else if (tag === "sb.cat.bullet") {
+                                setSbMode("bullet");
+                                try { Promise.resolve(rpc.exports.armBulletAim()); } catch (armErr) {}
+                            } else if (tag === "bullet.aim") {
+                                bulletFollow = !bulletFollow;
+                                setText(bulletAimBtn, bulletFollow ? "aim: turrets" : "aim: angle");
+                            } else if (tag === "bullet.collide") {
+                                bulletCollide = !bulletCollide;
+                                refreshBulletToggles();
+                            } else if (tag === "bullet.orbit") {
+                                bulletOrbit = !bulletOrbit;
+                                refreshBulletToggles();
+                            } else if (tag === "bullet.ai") {
+                                bulletAi = !bulletAi;
+                                refreshBulletToggles();
+                            } else if (tag === "bullet.override") {
+                                const boName = textValue(sandboxName.view) || "";
+                                if (!bulletOverrideOn && !boName) {
+                                    showResult("bullet override", "type or BROWSE a bullet name first");
+                                } else {
+                                    bulletOverrideOn = !bulletOverrideOn;
+                                    setText(bulletOverBtn, bulletOverrideOn ? "override: on" : "override: off");
+                                    const boSend = bulletOverrideOn ? boName : null;
+                                    callAsyncLogged("bullet override", "bullets override " + (boSend ? boSend : "off"), "bullets.override", function () { return rpc.exports.setBulletOverride(boSend); });
+                                }
+                            } else if (tag === "bullet.probe") {
+                                const pName = textValue(sandboxName.view) || "";
+                                const pCfg = { name: pName || null, team: teamValue(sandboxTeam.view), damage: numberValue(bulletDamage.view), speed: numberValue(bulletSpeed.view), range: numberValue(bulletRange.view), angle: numberValue(bulletAngle.view), gravity: numberValue(bulletGravity.view) === null ? 0 : numberValue(bulletGravity.view), collision: bulletCollide, orbits: bulletOrbit, ai: bulletAi, follow: bulletFollow, offset: textValue(sandboxOffset.view) || null, life: numberValue(bulletLife.view), droneSec: numberValue(bulletDroneSec.view), probeSec: 4 };
+                                callAsyncLogged("bullet probe", "sandbox bulletprobe " + pName, null, function () { return rpc.exports.probeBullet(pCfg); });
+                            } else if (tag === "ground.clear") {
+                                callAsyncLogged("clear spawned blocks", null, null, function () { return rpc.exports.clearSpawnedBlocks(); });
+                            } else if (tag === "sandbox.spawn" && sbMode === "ground") {
+                                const gName = textValue(sandboxName.view) || "";
+                                const gOff = textValue(sandboxOffset.view) || "";
+                                const gSx = numberValue(blockScaleX.view);
+                                const gSy = numberValue(blockScaleY.view);
+                                const gAng = numberValue(blockAngle.view);
+                                callAsyncLogged("ground spawn", "sandbox ground " + gName + (gOff ? " offset=" + gOff : "") + kv("scalex", gSx) + kv("scaley", gSy) + kv("angle", gAng), null, function () { return rpc.exports.spawnBlock({ name: gName || null, offset: gOff || null, scaleX: gSx, scaleY: gSy, angle: gAng }); });
+                            } else if (tag === "sandbox.spawn" && sbMode === "bullet") {
+                                const bName = textValue(sandboxName.view) || "";
+                                const bOff = textValue(sandboxOffset.view) || "";
+                                const bTeam = teamValue(sandboxTeam.view);
+                                const bDmg = numberValue(bulletDamage.view);
+                                const bSpd = numberValue(bulletSpeed.view);
+                                const bRng = numberValue(bulletRange.view);
+                                const bAng = numberValue(bulletAngle.view);
+                                const bGrav = numberValue(bulletGravity.view);
+                                const bLife = numberValue(bulletLife.view);
+                                const bDrone = numberValue(bulletDroneSec.view);
+                                callAsyncLogged("bullet spawn", "sandbox bullet " + bName + kv("time", bLife) + kv("drone", bDrone) + (bTeam !== null ? " team=" + bTeam : "") + kv("damage", bDmg) + kv("speed", bSpd) + kv("range", bRng) + " gravity=" + (bGrav === null ? 0 : bGrav) + " collide=" + (bulletCollide ? "on" : "off") + " orbit=" + (bulletOrbit ? "on" : "off") + " ai=" + (bulletAi ? "on" : "off") + " aim=" + (bulletFollow ? "on" : "off") + kv("angle", bAng) + (bOff ? " offset=" + bOff : ""), null, function () {
+                                    return rpc.exports.spawnBullet({ name: bName || null, team: bTeam, damage: bDmg, speed: bSpd, range: bRng, gravity: bGrav === null ? 0 : bGrav, collision: bulletCollide, orbits: bulletOrbit, ai: bulletAi, follow: bulletFollow, angle: bAng, offset: bOff || null, life: bLife, droneSec: bDrone });
+                                });
                             } else if (tag === "sandbox.spawn") {
                                 const sbName = textValue(sandboxName.view) || "";
                                 const sbRarity = numberValue(sandboxRarity.view);
@@ -4192,6 +4615,9 @@ Java.perform(function () {
                                 call("as enemy status", function () { return rpc.exports.npcStatus(); });
                             } else if (tag === "npc.probe") {
                                 callAsyncLogged("as enemy probe", "npc probe", null, function () { return rpc.exports.npcProbe(); });
+                            } else if (tag === "blocks.probe") {
+                                const bpF = textValue(blkFilter.view) || null;
+                                callAsyncLogged("blocks probe", null, null, function () { return rpc.exports.blockProbe(bpF); });
                             } else if (tag === "npc.options") {
                                 const npO = npcOptionsPayload();
                                 callLogged("as enemy options", null, null, function () { return rpc.exports.setNpcOptions(npO); }, null, logItems("npc opts", "npc.opts", [["immortal", npO.immortal ? "on" : "off"], ["ai", npO.aiEnabled ? "on" : "off"], ["steer", npO.steer ? "on" : "off"], ["gate", npO.gate ? "on" : "off"], ["speed", npO.moveSpeed], ["jump", npO.jumpSpeed]]));
@@ -4376,6 +4802,15 @@ Java.perform(function () {
                                 showEnemyPathBrowser(enemyNameRow.getChildAt(1), function (resolvesTo) {
                                     setEditableText(enemyName.view, resolvesTo);
                                 });
+                            } else if (tag === "picker.sandboxBrowse" && sbMode !== "enemy") {
+                                const catKind = sbMode;
+                                showResult("catalog", "loading " + catKind + " list...");
+                                Promise.resolve(rpc.exports.getSpawnCatalog(catKind === "bullet" ? "bullet" : "ground")).then(function (list) {
+                                    Java.scheduleOnMainThread(function () {
+                                        showResult("catalog", (list ? list.length : 0) + " " + catKind + " entries");
+                                        showPicker(sandboxName.view, (list || []).map(function (e) { return { display: e.display, value: e.name }; }), catKind === "bullet" ? function (picked) { fillBulletDefaults(picked); } : (catKind === "ground" ? function (picked) { fillBlockDefaults(picked); } : null));
+                                    });
+                                }).catch(function (e) { Java.scheduleOnMainThread(function () { showResult("catalog FAILED", String(e)); }); });
                             } else if (tag === "picker.sandboxBrowse") {
                                 showEnemyPathBrowser(sandboxNameRow.getChildAt(1), function (resolvesTo) {
                                     setEditableText(sandboxName.view, resolvesTo);
@@ -4431,8 +4866,8 @@ Java.perform(function () {
                                 const audioPathVal = textValue(audioTarget.view);
                                 if (tag !== "audio.stop" && !audioPathVal) { showResult("audio", "pick a clip first (BROWSE, or search kind:audio)"); return; }
                                 let audioCall;
+                                if (tag === "audio.play") { showAudioPlayer(audioPathVal); return; }
                                 if (tag === "audio.info") audioCall = rpc.exports.audioInfo(audioPathVal);
-                                else if (tag === "audio.play") audioCall = rpc.exports.audioPlay(audioPathVal, 1);
                                 else if (tag === "audio.stop") audioCall = rpc.exports.audioStop();
                                 else if (tag === "audio.restore") audioCall = rpc.exports.audioRestore(audioPathVal);
                                 else if (tag === "audio.export" || tag === "audio.import") {
@@ -4561,20 +4996,32 @@ Java.perform(function () {
                                 if (!parsed.ok) { showResult("sprite preview", parsed.error); return; }
                                 spritePreviewRow.setVisibility(View.VISIBLE.value);
                                 setText(spriteCaption, "loading...");
-                                const PREVIEW_MAX_DIM = 2048;
-                                let exportPromise;
-                                if (parsed.category === "item") {
-                                    exportPromise = rpc.exports.exportItemIcon(parsed.target, Number(parsed.slot), region, PREVIEW_MAX_DIM);
-                                } else if (parsed.category === "enemy") {
-                                    exportPromise = rpc.exports.exportEnemyIcon(parsed.target, parsed.slot, region, PREVIEW_MAX_DIM);
-                                } else if (parsed.category === "enemypart") {
-                                    exportPromise = rpc.exports.exportEnemyPartSprite(parsed.target, parsed.slot, region, PREVIEW_MAX_DIM);
-                                } else if (parsed.category === "itempart") {
-                                    exportPromise = rpc.exports.exportItemPartSprite(parsed.target, parsed.slot, region, PREVIEW_MAX_DIM);
-                                } else {
-                                    exportPromise = rpc.exports.exportUiIcon(parsed.target, region, PREVIEW_MAX_DIM);
-                                }
-                                renderSingleSpritePreview(exportPromise, spritePreview, spriteCaption, "sprite preview");
+                                const startPreviewRpc = function () {
+                                    if (parsed.category === "item") return rpc.exports.exportItemIcon(parsed.target, Number(parsed.slot), region);
+                                    if (parsed.category === "enemy") return rpc.exports.exportEnemyIcon(parsed.target, parsed.slot, region);
+                                    if (parsed.category === "enemypart") return rpc.exports.exportEnemyPartSprite(parsed.target, parsed.slot, region);
+                                    if (parsed.category === "itempart") return rpc.exports.exportItemPartSprite(parsed.target, parsed.slot, region);
+                                    return rpc.exports.exportUiIcon(parsed.target, region);
+                                };
+                                cbWithVersion(function (ver) {
+                                    cbPruneCache(ver);
+                                    const cacheFile = cbCacheFile(ver, pathVal, region);
+                                    let cachedBmp = null;
+                                    try { if (JFile.$new(JString.$new(cacheFile)).exists()) cachedBmp = BitmapFactory.decodeFile(JString.$new(cacheFile)); } catch (e) { cachedBmp = null; }
+                                    if (cachedBmp) {
+                                        Java.scheduleOnMainThread(function () {
+                                            spritePreview.setImageBitmap(cachedBmp);
+                                            setText(spriteCaption, cachedBmp.getWidth() + "x" + cachedBmp.getHeight() + "  (cached)");
+                                            showResult("sprite preview", { cached: cacheFile });
+                                        });
+                                        return;
+                                    }
+                                    renderSingleSpritePreview(startPreviewRpc(), spritePreview, spriteCaption, "sprite preview", function (bytes) {
+                                        try { writeFileBytes(cacheFile, bytes); } catch (e) {}
+                                    });
+                                });
+                            } else if (tag === "sprite.cacheclear") {
+                                showResult("preview cache", "cleared " + cbClearCache() + " cached previews (" + CB_CACHE + ")");
                             } else if (tag === "picker.importBrowse") {
                                 showSpriteCatalogBrowser(spritePathRow.getChildAt(1), function (resolvesTo) {
                                     setEditableText(importTargetPath.view, buildSpritePath(resolvesTo));
@@ -4603,6 +5050,7 @@ Java.perform(function () {
                                 if (!pathVal) { showResult("sprite import", "pick a file (BROWSE) or type a path first"); return; }
                                 const parsed = parseSpritePath(targetPathVal);
                                 if (!parsed.ok) { showResult("sprite import", parsed.error); return; }
+                                cbClearCache();
                                 setText(importCaption, "importing...");
                                 globalThis.__coreboundBridgeEvent("uiSpriteImportRequest", {
                                     category: parsed.category,
@@ -4634,7 +5082,6 @@ Java.perform(function () {
                                 const ewVal = numberValue(exportWidth.view);
                                 const ehVal = numberValue(exportHeight.view);
                                 const exportRegion = (ewVal && ewVal > 0 && ehVal && ehVal > 0) ? { x: exVal || 0, y: eyVal || 0, width: ewVal, height: ehVal } : null;
-                                if (!exportPathVal) { showResult("sprite export", "an output path is required"); return; }
                                 if (!exportTargetPathVal) { showResult("sprite export", "path is required - type one or BROWSE"); return; }
                                 const exportParsed = parseSpritePath(exportTargetPathVal);
                                 if (!exportParsed.ok) { showResult("sprite export", exportParsed.error); return; }
@@ -4653,11 +5100,15 @@ Java.perform(function () {
                                     exportPromise2 = rpc.exports.exportUiIcon(exportParsed.target, exportRegion);
                                 }
                                 renderSingleSpritePreview(exportPromise2, exportPreview, exportCaption, "sprite export", function (bytes) {
+                                    const genName = cbTag(exportTargetPathVal) + "__" + cbRegionTag(exportRegion) + ".png";
+                                    let outP = String(exportPathVal || "").trim();
+                                    if (!outP) outP = "${CB_EXPORT_DIR}/" + genName;
+                                    else if (outP.toLowerCase().slice(-4) !== ".png") outP = (outP.slice(-1) === "/" ? outP.slice(0, -1) : outP) + "/" + genName;
                                     try {
-                                        writeFileBytes(exportPathVal, bytes);
-                                        setText(exportCaption, textValue(exportCaption) + "  -> saved to " + exportPathVal);
+                                        writeFileBytes(outP, bytes);
+                                        setText(exportCaption, textValue(exportCaption) + "  -> saved to " + outP);
                                     } catch (e) {
-                                        setText(exportCaption, "Rendered OK but failed to write to " + exportPathVal + " - " + String(e));
+                                        setText(exportCaption, "Rendered OK but failed to write to " + outP + " - " + String(e));
                                     }
                                 });
                             } else if (tag === "atlas.pick") {
@@ -4675,6 +5126,7 @@ Java.perform(function () {
                                 if (!atlasTargetVal && tag !== "atlas.import") { showResult("sprite atlas", "target is required: a sprite browser path, e.g. Enemy/Luxurge/GameAsset/tentacle 1 (PICK fills it in)"); return; }
                                 const atlasPathVal = textValue(atlasPath.view);
                                 if (tag === "atlas.import" && !atlasPathVal) { showResult("sprite atlas", "pick (BROWSE) or type the atlas PNG path first"); return; }
+                                if (tag === "atlas.import") cbClearCache();
                                 showResult("sprite atlas", "Working... (a full-sheet read can take a while, result shows here)");
                                 globalThis.__coreboundBridgeEvent("uiSpriteAtlasRequest", {
                                     mode: tag.slice(6),
@@ -4691,7 +5143,7 @@ Java.perform(function () {
                                 showResult("raw", value);
                             }
                         } catch (e) {
-                            showResult("UI action FAILED", String(e));
+                            showResult("UI action FAILED (" + tag + ")", String(e) + (e && e.stack ? " | " + String(e.stack).slice(0, 260) : ""));
                         }
                     }
                 }
@@ -4768,6 +5220,18 @@ Java.perform(function () {
             npcRarityRow.getChildAt(2).setOnClickListener(actionListener);
             npcRarityRow.getChildAt(3).setOnClickListener(actionListener);
             npcSpeedRow.getChildAt(2).setOnClickListener(actionListener);
+            blkRow.getChildAt(1).setOnClickListener(actionListener);
+            sbCatEnemy.setOnClickListener(actionListener);
+            sbCatGround.setOnClickListener(actionListener);
+            sbCatBullet.setOnClickListener(actionListener);
+            bulletAimBtn.setOnClickListener(actionListener);
+            bulletOverBtn.setOnClickListener(actionListener);
+            bulletCollideBtn.setOnClickListener(actionListener);
+            bulletOrbitBtn.setOnClickListener(actionListener);
+            bulletAiBtn.setOnClickListener(actionListener);
+            bulletProbeBtn.setOnClickListener(actionListener);
+            previewCacheRow.getChildAt(0).setOnClickListener(actionListener);
+            groundRow.getChildAt(0).setOnClickListener(actionListener);
             npcToolRow.getChildAt(0).setOnClickListener(actionListener);
             spriteTapRow.getChildAt(0).setOnClickListener(actionListener);
             spriteTapRow.getChildAt(1).setOnClickListener(actionListener);
@@ -5193,6 +5657,7 @@ Java.perform(function () {
                             }
                             removeBubble();
                             closeWorldEditor();
+                            closeMedia();
                             globalThis.__coreboundMenu = null;
                         } catch (e) { console.log("[menu] close failed: " + e); }
                     }
@@ -5438,7 +5903,7 @@ function deleteProfile(name) {
     fs.unlinkSync(file);
     console.log(`[+] Deleted profile "${name}".`);
 }
-const SPRITE_EXPORT_DIR = "sprite-exports";
+const SPRITE_EXPORT_DIR = CB_EXPORT_DIR;
 function sprFileArg(rest, from) {
     const i = rest.findIndex((t, k) => k >= from && /^path=/i.test(t));
     return i < 0 ? { end: rest.length, file: null } : { end: i, file: rest.slice(i).join(" ").slice(5).trim() || null };
@@ -5609,7 +6074,7 @@ async function atlasExportFiles(category, slot, outBase) {
     if (!r || !r.ok) return { ok: false, error: (r && r.error) || "unknown error" };
     const base = outBase
         ? expandUserPath(String(outBase)).replace(/\.png$/i, "")
-        : path.join(SPRITE_EXPORT_DIR, `atlas_${category}_${String(r.slot).replace(/[^A-Za-z0-9_.-]+/g, "_").slice(0, 60)}_${Date.now()}`);
+        : path.join(CB_ATLAS_DIR, `atlas_${category}_${String(r.slot).replace(/[^A-Za-z0-9_.-]+/g, "_").slice(0, 60)}_${Date.now()}`);
     mkdirUser(path.dirname(path.resolve(base)));
     writeUserFile(base + ".png", Buffer.from(r.base64Png, "base64"));
     writeUserFile(base + ".guide.png", Buffer.from(r.guidePng, "base64"));
@@ -5794,7 +6259,7 @@ async function handleUiFontImportRequest(req) {
 }
 
 const AUDIO_IMPORT_MAX_BYTES = 64 * 1024 * 1024;
-const AUDIO_EXPORT_DIR = "audio-exports";
+const AUDIO_EXPORT_DIR = CB_AUDIO_DIR + "/export";
 async function handleUiAudioRequest(req) {
     const action = req && req.action, target = req && req.target, label = "audio " + action;
     if (!target) { reflectToUi(label, "pick a clip first"); return; }
@@ -6081,6 +6546,10 @@ const HELP_TEXT = `
             aim=on|off                     Re-aim the puppet's bullets at the real enemy while steering (default on)
             input=auto|arrows|joystick     Which on-screen control the puppet uses (auto: by archetype)
    npc archetypes [filter]                   Table of every enemy's archetype: class chain, gravity, legs, ranged, controls
+   sandbox ground <block name> [offset=x,y] [scalex=N] [scaley=N] [angle=deg]  Spawn a block/hazard prefab (Loadstrider, MagmaPlatform, HangingMine...); sandbox clearblocks removes them
+   sandbox bullet <name> [team=0|1|2] [damage=N] [speed=N] [range=N] [gravity=N] [collide=on|off] [orbit=on|off] [ai=on|off] [aim=on|off (on = follow the turrets' last shot)] [angle=deg] [offset=x,y] [time=s (0=forever)] [drone=s]   Fire a bullet (default: player team, aimed at the nearest target)
+   bullets override <name|off>               Every new bullet becomes this bullet (teams are kept)
+   blocks probe [filter]                     Read-only: which classes own the Blocks/Bullets atlas sprites, how they spawn (writes goose-block-probe.json)
    unpossess                                 Release control, restore enemy AI
    fire                                      Trigger possessed enemy's native attack
    tracked                                   List tracked enemies (for possess/duel)
@@ -6647,6 +7116,25 @@ async function handle(line) {
                     await runLoggedRpc(line.trim(), `rpc.exports.killSingleTracked(${JSON.stringify(rest.slice(1).join(" ") || null)})`, null);
                     break;
                 }
+                if (subcommand === "ground") {
+                    const gArgs = parseArgs(rest.slice(1));
+                    await runLoggedRpc(line.trim(), `rpc.exports.spawnBlock(${JSON.stringify({ name: gArgs._.join(" ") || null, offset: gArgs.offset === undefined ? null : String(gArgs.offset), scaleX: numOrNull(gArgs.scalex), scaleY: numOrNull(gArgs.scaley), angle: numOrNull(gArgs.angle) })})`, null);
+                    break;
+                }
+                if (subcommand === "bullet") {
+                    const bArgs = parseArgs(rest.slice(1));
+                    await runLoggedRpc(line.trim(), `rpc.exports.spawnBullet(${JSON.stringify({
+                        name: bArgs._.join(" ") || null, team: numOrNull(bArgs.team), damage: numOrNull(bArgs.damage), speed: numOrNull(bArgs.speed),
+                        range: numOrNull(bArgs.range), angle: numOrNull(bArgs.angle), follow: "aim" in bArgs ? onOffArg(bArgs.aim) : true,
+                        gravity: numOrNull(bArgs.gravity), collision: "collide" in bArgs ? onOffArg(bArgs.collide) : true, orbits: "orbit" in bArgs ? onOffArg(bArgs.orbit) : false, ai: "ai" in bArgs ? onOffArg(bArgs.ai) : true,
+                        offset: bArgs.offset === undefined ? null : String(bArgs.offset), life: numOrNull(bArgs.time), droneSec: numOrNull(bArgs.drone)
+                    })})`, null);
+                    break;
+                }
+                if (subcommand === "clearblocks") {
+                    await runLoggedRpc("sandbox clearblocks", "rpc.exports.clearSpawnedBlocks()", null);
+                    break;
+                }
                 if (subcommand === "spawn") {
                     const args = parseArgs(rest.slice(1));
                     await runLoggedRpc(line.trim(), `rpc.exports.spawnSandboxEnemy(${JSON.stringify({
@@ -6750,6 +7238,21 @@ async function handle(line) {
                     else if (!payload.name) payload.name = tok;
                 }
                 await runLoggedRpc("team " + rest.join(" "), `rpc.exports.setTrackedEnemyTeam(${JSON.stringify(payload)})`, "team|" + String(payload.name || "").toLowerCase());
+                break;
+            }
+            case "bullets": {
+                if (rest[0]?.toLowerCase() === "override") {
+                    const bo = rest.slice(1).join(" ");
+                    const off = !bo || bo.toLowerCase() === "off";
+                    await runLoggedRpc("bullets override " + (off ? "off" : bo), `rpc.exports.setBulletOverride(${JSON.stringify(off ? null : bo)})`, "bullets.override");
+                } else console.log("usage: bullets override <bullet name|off>");
+                break;
+            }
+            case "blocks": {
+                const bpSub = rest[0]?.toLowerCase();
+                if (bpSub === "probe") {
+                    await runLoggedRpc("blocks probe", `rpc.exports.blockProbe(${JSON.stringify(rest.slice(1).join(" ") || null)})`, null, { skipLog: true, timeoutMs: 120000 });
+                } else console.log("usage: blocks probe [filter]");
                 break;
             }
             case "npc": {
@@ -12003,6 +12506,7 @@ Il2Cpp.perform(() => {
             R.bulletM = m;
             m.implementation = function (a, b, c, d, e, f) {
                 let cc = c;
+                try { if (!BLK.inSpawn) { if (BLK.override.on && BLK.override.obj) a = BLK.override.obj; blkNoteBullet(b, c, e); } } catch (err) {}
                 try {
                     if (NPC.active && NPC.swapped && NPC.realPos && e && !e.handle.isNull()) {
                         let mine = NPC.cnHandles.has(String(e.handle));
@@ -12025,7 +12529,9 @@ Il2Cpp.perform(() => {
                         }
                     }
                 } catch (err) { NPC.redirectErrors++; }
-                return m.invoke(a, b, cc, d, e, f);
+                const res = m.invoke(a, b, cc, d, e, f);
+                try { if (!BLK.inSpawn && BLK.override.on && res) blkPostSpawnOverride(res, cc, e); } catch (err) { BLK.lastOverrideError = String(err); }
+                return res;
             };
             R.bulletHook = true;
             console.log("[npc] aim redirect installed on the bullet spawner " + m.name);
@@ -13137,7 +13643,7 @@ void probeRestore (GumInvocationContext * ic)
             try {
                 const updateMethod = Main.class(className).method("Update", 0);
                 Interceptor.attach(updateMethod.virtualAddress, {
-                    onEnter: () => { watchdogOnFrame(); drain(); drainNaturalKills(); drainTrackedKillQueue(); }
+                    onEnter: () => { watchdogOnFrame(); drain(); drainNaturalKills(); drainTrackedKillQueue(); try { drainBulletOrbits(); } catch (e) {} try { drainBulletDrones(); } catch (e) {} }
                 });
                 hooked.push(className);
             } catch (e) {
@@ -14245,7 +14751,7 @@ void probeRestore (GumInvocationContext * ic)
             try { const row = await audioRow(pathStr); return { ok: true, ...await runOnMainThread(() => audioClipInfo(row.obj)) }; }
             catch (e) { return { ok: false, error: String(e.message || e) }; }
         },
-        async audioPlay(pathStr, volume) {
+        async audioPlay(pathStr, volume, from) {
             try {
                 const row = await audioRow(pathStr);
                 const info = await runOnMainThread(() => {
@@ -14259,6 +14765,7 @@ void probeRestore (GumInvocationContext * ic)
                     fileSafe(() => src.method("set_spatialBlend", 1).invoke(0), null);
                     fileSafe(() => src.method("set_volume", 1).invoke(Math.max(0, Math.min(1, cleanNum(volume) === null ? 1 : cleanNum(volume)))), null);
                     src.method("Play", 0).invoke();
+                    if (from > 0) src.method("set_time", 1).invoke(Number(from));
                     const ci = audioClipInfo(row.obj);
                     fileSafe(() => O.method("Destroy", 2).invoke(go, ci.length + 0.5), null);
                     audioPlaying = { go };
@@ -18024,6 +18531,837 @@ void probeRestore (GumInvocationContext * ic)
         console.log("[tap] (" + Math.round(x) + "," + Math.round(y) + ") -> unity (" + Math.round(sx) + "," + Math.round(sy) + "): " + wire.length + " hit(s)" + (notes.length ? " | " + notes.join("; ") : ""));
         return { ok: true, screen: { w: Sw, h: Sh, sx: Math.round(sx), sy: Math.round(sy) }, hits: wire, notes };
     }
+    const BP_BASES = ["Bullet", "Hazard", "Ground", "Entity"];
+    const BP_TEX_RE = /blocks|bullets/i;
+    const BP = { types: null };
+
+    function bpFindClass(name) {
+        try { return Main.class(name); } catch (e) {}
+        for (const asm of Il2Cpp.domain.assemblies) {
+            try { const k = asm.image.tryClass(name); if (k) return k; } catch (e) {}
+        }
+        return null;
+    }
+    function bpIsA(klass, baseName) {
+        for (let k = klass; k; k = k.parent) if (k.name === baseName) return true;
+        return false;
+    }
+    function bpLive(o) { try { return !!o && !o.handle.isNull(); } catch (e) { return false; } }
+    function bpTypeObj(name) {
+        const k = bpFindClass(name);
+        return k ? k.type.object : null;
+    }
+    function bpTypes() {
+        if (BP.types) return BP.types;
+        ensureSpriteClasses();
+        const t = { sr: null, bases: {} };
+        const srk = bpFindClass("UnityEngine.SpriteRenderer") || bpFindClass("SpriteRenderer");
+        if (srk) t.sr = srk.type.object;
+        for (const b of BP_BASES) { const k = bpFindClass(b); t.bases[b] = k ? k : null; }
+        BP.types = t;
+        return t;
+    }
+    function bpFieldBrief(klass) {
+        const out = [];
+        let fields = [];
+        try { fields = klass.fields; } catch (e) {}
+        for (const f of fields) {
+            let tn = "";
+            try { tn = f.type.name; } catch (e) { continue; }
+            if (/GameObject|Sprite|Prefab|BulletObject|ScriptableObject|Transform|Marker|Ground|Hazard|Entity|Enemy|Bullet/.test(tn)) {
+                out.push((f.isStatic ? "static " : "") + f.name + ":" + tn);
+            }
+        }
+        return out;
+    }
+    function bpSubclassTree(baseName, filter, skipEnemy) {
+        const rows = [];
+        for (const k of Main.classes) {
+            let n = "";
+            try { n = k.name; } catch (e) { continue; }
+            if (n === baseName || !bpIsA(k, baseName)) continue;
+            if (skipEnemy && bpIsA(k, "Enemy")) continue;
+            if (filter && n.toLowerCase().indexOf(filter) < 0) continue;
+            const row = { name: n, parent: k.parent ? k.parent.name : null, own: bpFieldBrief(k) };
+            try { row.abstract = !!k.isAbstract; } catch (e) {}
+            rows.push(row);
+        }
+        rows.sort((a, b) => a.name < b.name ? -1 : 1);
+        return rows;
+    }
+    function bpMarkerClasses() {
+        const rows = [];
+        for (const k of Main.classes) {
+            let n = "";
+            try { n = k.name; } catch (e) { continue; }
+            if (!/Marker$/.test(n)) continue;
+            rows.push({ name: n, fields: bpFieldBrief(k) });
+        }
+        return rows;
+    }
+    function bpMethodsTaking(klass, typeName) {
+        const rows = [];
+        if (!klass) return rows;
+        for (const m of klass.methods) {
+            let ps = [];
+            try { ps = m.parameters.map((p) => p.type.name + " " + p.name); } catch (e) { continue; }
+            if (!ps.some((s) => s.indexOf(typeName) >= 0)) continue;
+            let ret = "";
+            try { ret = m.returnType.name; } catch (e) {}
+            rows.push({ name: m.name, static: !!m.isStatic, params: ps, returns: ret });
+        }
+        return rows;
+    }
+    function bpGoOf(comp) { try { return comp.method("get_gameObject", 0).invoke(); } catch (e) { return null; } }
+    function bpParentGo(go) {
+        try {
+            const tr = go.method("get_transform", 0).invoke();
+            const p = tr.method("get_parent", 0).invoke();
+            if (!bpLive(p)) return null;
+            return p.method("get_gameObject", 0).invoke();
+        } catch (e) { return null; }
+    }
+    function bpOwnerOf(go, types) {
+        let cur = go;
+        for (let depth = 0; depth < 7 && bpLive(cur); depth++) {
+            for (const b of BP_BASES) {
+                const bk = types.bases[b];
+                if (!bk) continue;
+                let c = null;
+                try { c = getComponentOf(cur, bk.type.object); } catch (e) {}
+                if (bpLive(c)) return { base: b, cls: c.class.name, up: depth, obj: tryGetObjectName(cur) || "?" };
+            }
+            cur = bpParentGo(cur);
+        }
+        return null;
+    }
+    function bpActive(go) { try { return !!go.method("get_activeInHierarchy", 0).invoke(); } catch (e) { return null; } }
+    function bpSceneValid(go) {
+        try { return !!go.method("get_scene", 0).invoke().method("IsValid", 0).invoke(); } catch (e) { return null; }
+    }
+    function bpSpriteOwners(filter, types, rep) {
+        const owners = {};
+        if (!types.sr) { rep.errors.push("SpriteRenderer class not found"); return owners; }
+        const all = CoreImage.class("UnityEngine.Resources").method("FindObjectsOfTypeAll", 1).invoke(types.sr);
+        rep.stats.renderers = all.length;
+        let used = 0;
+        for (let i = 0; i < all.length; i++) {
+            const r = all.get(i);
+            let sprite = null, sname = "", tex = "";
+            try {
+                sprite = r.method("get_sprite", 0).invoke();
+                if (!bpLive(sprite)) continue;
+                sname = tryGetObjectName(sprite) || "";
+                const t = sprite.method("get_texture", 0).invoke();
+                if (bpLive(t)) tex = tryGetObjectName(t) || "";
+            } catch (e) { continue; }
+            const inAtlas = BP_TEX_RE.test(tex);
+            if (!inAtlas && !(filter && sname.toLowerCase().indexOf(filter) >= 0)) continue;
+            if (filter && sname.toLowerCase().indexOf(filter) < 0) continue;
+            used++;
+            const go = bpGoOf(r);
+            if (!go) continue;
+            const key = (/bullets/i.test(tex) ? "Bullets/" : /blocks/i.test(tex) ? "Blocks/" : "?/") + sname;
+            const o = owners[key] || (owners[key] = { n: 0, active: 0, scene: 0, prefabLike: 0, owners: {}, samples: [] });
+            o.n++;
+            if (bpActive(go)) o.active++;
+            const sv = bpSceneValid(go);
+            if (sv === true) o.scene++; else if (sv === false) o.prefabLike++;
+            const own = bpOwnerOf(go, types);
+            const label = own ? own.base + ":" + own.cls + (own.up ? "^" + own.up : "") : "(no Ground/Hazard/Entity/Bullet owner)";
+            o.owners[label] = (o.owners[label] || 0) + 1;
+            if (o.samples.length < 2) o.samples.push((tryGetObjectName(go) || "?") + (own ? " <- " + own.obj : ""));
+        }
+        rep.stats.matchedRenderers = used;
+        return owners;
+    }
+    function bpLiveGroups(types, rep) {
+        const groups = {};
+        for (const b of ["Ground", "Hazard", "Bullet"]) {
+            const bk = types.bases[b];
+            if (!bk) continue;
+            let all = null;
+            try { all = CoreImage.class("UnityEngine.Resources").method("FindObjectsOfTypeAll", 1).invoke(bk.type.object); } catch (e) { rep.errors.push("live " + b + ": " + e); continue; }
+            const g = groups[b] = {};
+            for (let i = 0; i < all.length; i++) {
+                const c = all.get(i);
+                if (!bpLive(c)) continue;
+                const cn = c.class.name;
+                const row = g[cn] || (g[cn] = { n: 0, active: 0, scene: 0, prefabLike: 0, samples: [] });
+                row.n++;
+                const go = bpGoOf(c);
+                if (go) {
+                    if (bpActive(go)) row.active++;
+                    const sv = bpSceneValid(go);
+                    if (sv === true) row.scene++; else if (sv === false) row.prefabLike++;
+                    if (row.samples.length < 2) row.samples.push(tryGetObjectName(go) || "?");
+                }
+            }
+        }
+        return groups;
+    }
+    function bpBulletObjects(types, rep) {
+        const rows = [];
+        const bo = bpFindClass("BulletObject");
+        if (!bo) { rep.errors.push("BulletObject class not found"); return rows; }
+        const bullet = types.bases.Bullet;
+        const all = CoreImage.class("UnityEngine.Resources").method("FindObjectsOfTypeAll", 1).invoke(bo.type.object);
+        for (let i = 0; i < all.length; i++) {
+            const o = all.get(i);
+            if (!bpLive(o)) continue;
+            const row = { name: tryGetObjectName(o) || "?" };
+            try { row.damage = o.field("damage").value; } catch (e) {}
+            try {
+                const m = o.field("model").value;
+                if (bpLive(m)) {
+                    row.model = tryGetObjectName(m);
+                    if (bullet) { const c = getComponentOf(m, bullet.type.object); if (bpLive(c)) row.bulletClass = c.class.name; }
+                }
+            } catch (e) {}
+            rows.push(row);
+        }
+        rows.sort((a, b) => a.name < b.name ? -1 : 1);
+        return rows;
+    }
+    function bpWorldGenHints() {
+        const out = [];
+        const wg = bpFindClass("WorldGenerator");
+        if (wg) out.push({ class: "WorldGenerator", fields: bpFieldBrief(wg) });
+        for (const n of ["GroundManager", "BulletManager", "EffectManager", "RoomManager"]) {
+            const k = bpFindClass(n);
+            if (k) out.push({ class: n, fields: bpFieldBrief(k) });
+        }
+        return out;
+    }
+    function bpWriteFile(target, text) {
+        let err = null;
+        Java.performNow(() => {
+            try {
+                const f = Java.use("java.io.File").$new(target);
+                const parent = f.getParentFile();
+                if (parent && !parent.exists()) parent.mkdirs();
+                const os = Java.use("java.io.FileOutputStream").$new(target, false);
+                try {
+                    const b64 = Buffer.from(String(text), "utf8").toString("base64");
+                    os.write.overload("[B").call(os, Java.use("android.util.Base64").decode(b64, 0));
+                } finally { os.close(); }
+            } catch (e) { err = e; }
+        });
+        if (err) throw err;
+    }
+    function blockProbeImpl(opts) {
+        const filter = opts && opts.filter ? String(opts.filter).toLowerCase() : null;
+        const rep = { ok: true, errors: [], stats: {}, filter };
+        const types = bpTypes();
+        const step = (label, fn) => { try { return fn(); } catch (e) { rep.errors.push(label + ": " + e); return null; } };
+        rep.classes = {};
+        rep.classes.Ground = step("Ground tree", () => bpSubclassTree("Ground", filter, false));
+        rep.classes.Hazard = step("Hazard tree", () => bpSubclassTree("Hazard", filter, false));
+        rep.classes.Bullet = step("Bullet tree", () => bpSubclassTree("Bullet", filter, false));
+        rep.classes.EntityNonEnemy = step("Entity tree", () => bpSubclassTree("Entity", filter, true));
+        rep.markers = step("markers", () => bpMarkerClasses());
+        rep.managers = step("managers", () => bpWorldGenHints());
+        rep.bulletSpawnMethods = step("bullet spawn methods", () => bpMethodsTaking(bpFindClass("BulletManager"), "BulletObject"));
+        rep.live = step("live groups", () => bpLiveGroups(types, rep));
+        rep.bulletObjects = step("bullet objects", () => bpBulletObjects(types, rep));
+        rep.spriteOwners = step("sprite owners", () => bpSpriteOwners(filter, types, rep));
+        let file = null;
+        const text = JSON.stringify(rep, null, 1);
+        for (const target of ["/sdcard/Pictures/goose-block-probe.json", "/sdcard/Download/goose-block-probe.json"]) {
+            try { bpWriteFile(target, text); file = target; break; } catch (e) { rep.errors.push("write " + target + ": " + e); }
+        }
+        rep.file = file;
+        rep.bytes = text.length;
+        return rep;
+    }
+    const BLK = { spawned: [], src: {}, spawner: null, override: { on: false, name: null, obj: null }, lastBullet: null, lastAim: null, lastSrc: null, entField: null, lastBulletObj: null, drones: [], droneCls: null, watch: null, hooks: null, orbits: [], zero: null, track: false, inSpawn: false, teamField: null };
+    const BLK_RAIL = new Set(["MovingCrate", "WorkshopLift", "RailPlatform"]);
+    const BLK_SKIP = new Set(["NullwalkerHead", "PyroclastPlatform", "MovingGround"]);
+
+    function blkAllOf(klass) {
+        return CoreImage.class("UnityEngine.Resources").method("FindObjectsOfTypeAll", 1).invoke(klass.type.object);
+    }
+    function blkAlive(o) {
+        if (!bpLive(o)) return false;
+        try { return !!bpFindClass("UnityEngine.Object").method("op_Implicit", 1).invoke(o); } catch (e) { return true; }
+    }
+    function blkTeams() {
+        if (TeamEnemy === undefined) {
+            try {
+                const csClass = Main.class("cs");
+                TeamEnemy = csClass.field("Enemy").value;
+                TeamPlayer = csClass.field("Player").value;
+                TeamNeutral = csClass.field("Neutral").value;
+            } catch (e) { TeamEnemy = 0; TeamPlayer = 1; TeamNeutral = 2; }
+        }
+    }
+    function blkBasePos(cfg) {
+        ensureSpriteClasses();
+        const off = parseSpawnOffset(cfg.offset, cfg.offsetX, cfg.offsetY);
+        if (off.error) return { error: off.error };
+        let base = null;
+        try {
+            const pl = npcPlayer();
+            if (pl && npcRunReady()) {
+                const pp = pl.method("get_transform", 0).invoke().method("get_position", 0).invoke();
+                base = { x: pp.field("x").value, y: pp.field("y").value + 0.5 };
+            }
+        } catch (e) { base = null; }
+        if (!base && lastSpawnPosition) {
+            try { base = { x: lastSpawnPosition.field("x").value, y: lastSpawnPosition.field("y").value }; } catch (e) { base = null; }
+        }
+        if (!base) return { error: "no position yet; enter a run (or a map once) so there is a position to spawn at" };
+        return { x: base.x + off.x, y: base.y + off.y, base: { x: base.x, y: base.y } };
+    }
+    function blkPosOf(comp) {
+        const p = comp.method("get_transform", 0).invoke().method("get_position", 0).invoke();
+        return { x: p.field("x").value, y: p.field("y").value };
+    }
+
+    function blkBulletObjects() {
+        const bo = bpFindClass("BulletObject");
+        if (!bo) throw new Error("BulletObject class not found");
+        const all = blkAllOf(bo), out = [];
+        for (let i = 0; i < all.length; i++) {
+            const o = all.get(i);
+            if (!bpLive(o)) continue;
+            out.push({ name: tryGetObjectName(o) || "?", obj: o });
+        }
+        return out;
+    }
+    function blkBulletObjectsDeep() {
+        const base = blkBulletObjects();
+        const seen = new Set(base.map((e) => e.name.toLowerCase()));
+        const out = base.slice(), t0 = Date.now(), perClass = {};
+        const fieldsOf = (klass) => {
+            const key = klass.name;
+            if (perClass[key]) return perClass[key];
+            const list = [];
+            for (let k = klass; k; k = k.parent) {
+                let fs = [];
+                try { fs = k.fields; } catch (e) {}
+                for (const f of fs) { try { if (f.isStatic) continue; const tn = f.type.name; if (tn === "BulletObject" || tn === "BulletObject[]") list.push({ name: f.name, arr: tn.endsWith("[]") }); } catch (e) {} }
+            }
+            perClass[key] = list;
+            return list;
+        };
+        const add = (o, src) => {
+            if (!bpLive(o)) return;
+            const nm = tryGetObjectName(o) || "?";
+            if (seen.has(nm.toLowerCase())) return;
+            seen.add(nm.toLowerCase());
+            out.push({ name: nm, obj: o, via: src });
+        };
+        for (const bn of ["Enemy", "WeaponModule", "Hazard", "Bullet"]) {
+            const bk = bpFindClass(bn);
+            if (!bk) continue;
+            let all = null;
+            try { all = blkAllOf(bk); } catch (e) { continue; }
+            for (let i = 0; i < all.length; i++) {
+                if (Date.now() - t0 > 6000) { BLK.deepTruncated = true; return out; }
+                const c = all.get(i);
+                if (!bpLive(c)) continue;
+                let fl = [];
+                try { fl = fieldsOf(c.class); } catch (e) {}
+                for (const f of fl) {
+                    try {
+                        const v = c.field(f.name).value;
+                        if (!f.arr) add(v, c.class.name);
+                        else if (bpLive(v)) { for (let j = 0; j < v.length; j++) add(v.get(j), c.class.name); }
+                    } catch (e) {}
+                }
+            }
+        }
+        return out;
+    }
+    function blkFindBullet(name) {
+        const want = String(name || "").trim().toLowerCase();
+        if (!want) return null;
+        const pick = (list) => list.find((e) => e.name.toLowerCase() === want) || list.find((e) => e.name.toLowerCase().indexOf(want) >= 0) || null;
+        return pick(blkBulletObjects()) || pick(blkBulletObjectsDeep());
+    }
+    function blkSpawnerMethod() {
+        if (BLK.spawner) return BLK.spawner;
+        const hits = SIG.find({ hint: ["BulletManager"], isStatic: true, argc: 6, ret: "Bullet", params: ["BulletObject", "UnityEngine.Vector2", "UnityEngine.Vector2", "System.Single", "cn", "System.Boolean"] });
+        let m = null;
+        if (hits.length === 1) m = hits[0].m;
+        else m = Main.class("BulletManager").method("dfe", 6);
+        BLK.spawner = m;
+        return m;
+    }
+    function blkSource(teamInt) {
+        blkTeams();
+        if (Number(teamInt) === 1 && BLK.lastSrc) {
+            try { if (blkAlive(BLK.lastSrc.field("jfc").value)) return BLK.lastSrc; } catch (e) {}
+        }
+        const key = String(teamInt);
+        if (BLK.src[key]) {
+            try { if (blkAlive(BLK.src[key].field(BLK.entField || "jfc").value)) return BLK.src[key]; } catch (e) {}
+            BLK.src[key] = null;
+        }
+        const k = Main.class("cn");
+        const src = pinObj(k.alloc());
+        src.method(".ctor", 0).invoke();
+        let tf = null;
+        for (const f of k.fields) { try { if (!f.isStatic && f.type.name === "cs") { tf = f; break; } } catch (e) {} }
+        const fname = tf ? tf.name : "jfb";
+        src.field(fname).value = teamEnumValue(teamInt);
+        try {
+            const pl = npcPlayer();
+            if (pl) { for (const f of k.fields) { try { if (!f.isStatic && f.type.name === "Entity") { src.field(f.name).value = pl; BLK.entField = f.name; break; } } catch (e) {} } }
+        } catch (e) {}
+        BLK.src[key] = src;
+        return src;
+    }
+    function blkTeamFieldName() {
+        const k = Main.class("cn");
+        for (const f of k.fields) { try { if (!f.isStatic && f.type.name === "cs") return f.name; } catch (e) {} }
+        return "jfb";
+    }
+    function blkNoteBullet(b, c, e) {
+        if (!BLK.track || BLK.inSpawn || !e || e.handle.isNull()) return;
+        blkTeams();
+        if (!BLK.teamField) BLK.teamField = blkTeamFieldName();
+        if (String(e.field(BLK.teamField).value) !== String(TeamPlayer)) return;
+        try { if (!BLK.lastSrc || String(BLK.lastSrc.handle) !== String(e.handle)) BLK.lastSrc = pinObj(e); } catch (err) {}
+        const cx = c.field("x").value, cy = c.field("y").value, len = Math.sqrt(cx * cx + cy * cy);
+        if (len > 1e-3) BLK.lastAim = { x: cx / len, y: cy / len, px: b.field("x").value, py: b.field("y").value, t: Date.now() };
+    }
+    function blkArm() {
+        BLK.track = true;
+        return !!npcEnsureBulletHook();
+    }
+    function blkAim(px, py, team, follow, angleDeg) {
+        if (follow) {
+            const la = BLK.lastAim;
+            if (la && Date.now() - la.t < 5000) return { x: la.x, y: la.y, from: "turret shot " + ((Date.now() - la.t) / 1000).toFixed(1) + "s ago", muzzle: { x: la.px, y: la.py } };
+            let tx = null, ty = null;
+            try {
+                if (team === 1) {
+                    let best = 1e18;
+                    for (const en of liveTrackedEnemies()) {
+                        try {
+                            const p = blkPosOf(en.comp);
+                            const d = (p.x - px) * (p.x - px) + (p.y - py) * (p.y - py);
+                            if (d < best) { best = d; tx = p.x; ty = p.y; }
+                        } catch (e) {}
+                    }
+                } else {
+                    const pl = npcPlayer();
+                    if (pl) { const p = blkPosOf(pl); tx = p.x; ty = p.y; }
+                }
+            } catch (e) {}
+            if (tx !== null) {
+                const dx = tx - px, dy = ty - py, len = Math.sqrt(dx * dx + dy * dy);
+                if (len > 1e-3) return { x: dx / len, y: dy / len, from: team === 1 ? "nearest enemy (no turret shot in the last 5s)" : "player" };
+            }
+        }
+        const a = (angleDeg || 0) * Math.PI / 180;
+        return { x: Math.cos(a), y: Math.sin(a), from: "fixed angle " + (angleDeg || 0) };
+    }
+    function blkRb(bullet) {
+        try { const rb = bullet.field("rigidbody").value; return bpLive(rb) ? rb : null; } catch (e) { return null; }
+    }
+    function blkColliders(go) {
+        const ck = bpFindClass("UnityEngine.Collider2D");
+        if (!ck) return [];
+        const t = ck.type.object, out = [];
+        const walk = (g, depth) => {
+            try { const c = getComponentOf(g, t); if (bpLive(c)) out.push(c); } catch (e) {}
+            if (depth >= 3 || out.length >= 24) return;
+            try {
+                const tr = g.method("get_transform", 0).invoke();
+                const n = tr.method("get_childCount", 0).invoke();
+                for (let i = 0; i < n && out.length < 24; i++) walk(tr.method("GetChild", 1).invoke(i).method("get_gameObject", 0).invoke(), depth + 1);
+            } catch (e) {}
+        };
+        walk(go, 0);
+        return out;
+    }
+    function blkDefaultsImpl(name) {
+        const found = blkFindBullet(cleanStr(name));
+        if (!found) return { ok: false, error: "bullet not found" };
+        const o = found.obj;
+        const d = { ok: true, name: found.name, collision: true, ai: true, orbits: false };
+        try { d.damage = o.field("damage").value; } catch (e) {}
+        try { d.dissipateTime = o.field("dissipateTime").value; } catch (e) {}
+        try {
+            const model = o.field("model").value;
+            const bullet = bpTypes().bases.Bullet;
+            if (bpLive(model) && bullet) {
+                const c = getComponentOf(model, bullet.type.object);
+                if (bpLive(c)) {
+                    d.cls = c.class.name;
+                    d.isBomb = bpIsA(c.class, "GrenadeBullet");
+                    d.isOrbital = bpIsA(c.class, "OrbitalBullet");
+                    d.isDrone = bpIsA(c.class, "DroneBullet");
+                    d.isLuxurge = bpIsA(c.class, "LuxurgeBullet");
+                }
+                const rk = bpFindClass("UnityEngine.Rigidbody2D");
+                if (rk) {
+                    const rb = getComponentOf(model, rk.type.object);
+                    if (bpLive(rb)) d.gravity = Number(Number(rb.method("get_gravityScale", 0).invoke()).toFixed(3));
+                }
+            }
+        } catch (e) { d.error = String(e); }
+        if (d.isOrbital) { d.orbits = true; d.speed = 120; d.range = 3; d.gravity = 0; }
+        return d;
+    }
+    function drainBulletOrbits() {
+        const list = BLK.orbits;
+        if (!list.length) return;
+        let center = null;
+        try { const pl = npcPlayer(); if (pl) center = blkPosOf(pl); } catch (e) {}
+        if (!center) { BLK.orbits = []; return; }
+        const V3 = CoreImage.class("UnityEngine.Vector3");
+        if (!BLK.zero) BLK.zero = makeVector2(0, 0);
+        const now = Date.now();
+        const keep = [];
+        for (const o of list) {
+            try {
+                if (!o.bullet.field("active").value) continue;
+                const a = o.phase + o.w * (now - o.t0) / 1000;
+                const x = center.x + o.r * Math.cos(a), y = center.y + o.r * Math.sin(a);
+                o.bullet.method("get_transform", 0).invoke().method("set_position", 1).invoke(makeFloatStruct(V3, { x, y, z: 0 }));
+                if (o.rb) o.rb.method("set_linearVelocity", 1).invoke(BLK.zero);
+                keep.push(o);
+            } catch (e) {}
+        }
+        BLK.orbits = keep;
+    }
+
+    function blkDroneChargeMethod() {
+        if (BLK.droneCls) return BLK.droneCls;
+        const k = bpFindClass("DroneBullet");
+        let m = null;
+        if (k) { try { m = k.methods.find((x) => !x.isStatic && x.parameterCount === 1 && x.parameters[0].type.name === "UnityEngine.Vector2" && x.name !== ".ctor") || null; } catch (e) {} }
+        BLK.droneCls = m ? m.name : "vw";
+        return BLK.droneCls;
+    }
+    function drainBulletDrones() {
+        const list = BLK.drones;
+        if (!list.length) return;
+        let center = null;
+        try { const pl = npcPlayer(); if (pl) center = blkPosOf(pl); } catch (e) {}
+        if (!center) { BLK.drones = []; return; }
+        const now = Date.now(), keep = [];
+        for (const d of list) {
+            try {
+                if (!d.bullet.field("active").value) continue;
+                const t = (now - d.t0) / 1000;
+                if (t < d.followSec) {
+                    const a = d.phase + t * 1.6;
+                    d.bullet.field("target").value = makeVector2(center.x + 2.2 * Math.cos(a), center.y + 1 + 2.2 * Math.sin(a));
+                    keep.push(d);
+                    continue;
+                }
+                const me = blkPosOf(d.bullet);
+                let tx = null, ty = null;
+                if (d.team === 1) {
+                    let best = 1e18;
+                    for (const en of liveTrackedEnemies()) {
+                        try { const p = blkPosOf(en.comp); const dd = (p.x - me.x) * (p.x - me.x) + (p.y - me.y) * (p.y - me.y); if (dd < best) { best = dd; tx = p.x; ty = p.y; } } catch (e) {}
+                    }
+                } else { tx = center.x; ty = center.y; }
+                let dx = d.fallback.x, dy = d.fallback.y;
+                if (tx !== null) { dx = tx - me.x; dy = ty - me.y; }
+                const len = Math.sqrt(dx * dx + dy * dy) || 1;
+                d.bullet.method(blkDroneChargeMethod(), 1).invoke(makeVector2(dx / len, dy / len));
+                BLK.droneLog = { launched: (BLK.droneLog && BLK.droneLog.launched || 0) + 1, at: tx !== null ? "target" : "fixed angle" };
+            } catch (e) { BLK.droneLog = { error: String(e) }; }
+        }
+        BLK.drones = keep;
+    }
+    function blkSampleBullet(b, t0) {
+        const s = { t: Number(((Date.now() - t0) / 1000).toFixed(2)) };
+        try { s.live = blkAlive(b); } catch (e) { s.live = false; }
+        if (!s.live) return s;
+        try { s.active = !!b.field("active").value; } catch (e) {}
+        try { s.age = Number(Number(b.field("age").value).toFixed(2)); } catch (e) {}
+        try { s.dissipateLeft = Number(Number(b.field("dissipateTime").value).toFixed(2)); } catch (e) {}
+        try { const p = blkPosOf(b); s.pos = [Number(p.x.toFixed(2)), Number(p.y.toFixed(2))]; } catch (e) {}
+        const rb = blkRb(b);
+        if (rb) {
+            try { const v = rb.method("get_linearVelocity", 0).invoke(); s.vel = [Number(v.field("x").value.toFixed(2)), Number(v.field("y").value.toFixed(2))]; } catch (e) {}
+            try { s.bodyType = String(rb.method("get_bodyType", 0).invoke()); } catch (e) {}
+            try { s.gravityScale = Number(Number(rb.method("get_gravityScale", 0).invoke()).toFixed(2)); } catch (e) {}
+        }
+        try { s.paused = !!b.field("paused").value; } catch (e) {}
+        try { s.charging = !!b.field("charging").value; } catch (e) {}
+        try { const tg = b.field("target").value; s.target = [Number(tg.field("x").value.toFixed(2)), Number(tg.field("y").value.toFixed(2))]; } catch (e) {}
+        try { const par = b.field("parent").value; s.parentAlive = blkAlive(par) ? blkAlive(par.field(BLK.entField || "jfc").value) : false; } catch (e) {}
+        try { let on = 0, off = 0, trig = 0; for (const c of blkColliders(bpGoOf(b))) { let en = true; try { en = !!c.method("get_enabled", 0).invoke(); } catch (e) {} if (en) on++; else off++; try { if (c.method("get_isTrigger", 0).invoke()) trig++; } catch (e) {} } s.colliders = { on, off, trigger: trig }; } catch (e) {}
+        return s;
+    }
+    function blkInstallReleaseWatch() {
+        if (BLK.hooks) return BLK.hooks.length;
+        BLK.hooks = [];
+        const bm = Main.class("BulletManager");
+        let base = null;
+        try { base = Process.getModuleByName("libil2cpp.so").base; } catch (e) {}
+        for (const m of bm.methods) {
+            try {
+                if (!m.isStatic || m.parameterCount !== 1 || m.parameters[0].type.name !== "Bullet") continue;
+                const nm = m.name;
+                Interceptor.attach(m.virtualAddress, { onEnter(args) {
+                    const w = BLK.watch;
+                    if (!w || String(args[0]) !== w.handle) return;
+                    let bt = [];
+                    try { bt = Thread.backtrace(this.context, Backtracer.ACCURATE).slice(0, 8).map((a) => base ? "0x" + a.sub(base).toString(16) : String(a)); } catch (e) {}
+                    if (w.hits.length < 8) w.hits.push({ fn: nm, tSec: Number(((Date.now() - w.t0) / 1000).toFixed(2)), callers: bt });
+                } });
+                BLK.hooks.push(nm);
+            } catch (e) {}
+        }
+        return BLK.hooks.length;
+    }
+    function blkSpawnBulletImpl(cfg) {
+        cfg = cfg || {};
+        if (!npcRunReady()) return { ok: false, error: "enter a run first (the bullet manager only exists in a run)" };
+        const found = blkFindBullet(cleanStr(cfg.name));
+        if (!found) return { ok: false, error: "bullet \"" + cleanStr(cfg.name) + "\" not found - use BROWSE (BULLET) for the list" };
+        const bp = blkBasePos(cfg);
+        if (bp.error) return { ok: false, error: bp.error };
+        const tn = cleanNum(cfg.team);
+        const team = tn === null ? 1 : tn;
+        const orbit = !!cfg.orbits;
+        const speedIn = cleanNum(cfg.speed);
+        const rangeIn = cleanNum(cfg.range);
+        const speed = speedIn !== null ? speedIn : (orbit ? 120 : 15);
+        const follow = cfg.follow === undefined || cfg.follow === null ? true : !!cfg.follow;
+        const dir = blkAim(bp.x, bp.y, team, follow, cleanNum(cfg.angle));
+        const angle = Math.atan2(dir.y, dir.x) * 180 / Math.PI;
+        const m = blkSpawnerMethod();
+        let ox = bp.x, oy = bp.y, vel;
+        if (orbit) {
+            const r = rangeIn !== null ? rangeIn : 3;
+            ox = bp.base.x + r * dir.x; oy = bp.base.y + r * dir.y;
+            vel = makeVector2(0, 0);
+        } else {
+            if (dir.muzzle) { ox = dir.muzzle.x + (bp.x - bp.base.x); oy = dir.muzzle.y + (bp.y - bp.base.y); }
+            vel = makeVector2(dir.x * speed, dir.y * speed);
+        }
+        let bullet = null;
+        BLK.inSpawn = true;
+        try { bullet = m.invoke(found.obj, makeVector2(ox, oy), vel, angle, blkSource(team), cfg.ai === false ? false : true); }
+        finally { BLK.inSpawn = false; }
+        const rep = { ok: true, bullet: found.name, team, speed, aimed: orbit ? "orbit start" : dir.from, position: { x: Number(ox.toFixed(2)), y: Number(oy.toFixed(2)) } };
+        if (!bpLive(bullet)) { rep.ok = false; rep.error = "spawner returned no bullet"; return rep; }
+        try { rep.cls = bullet.class.name; } catch (e) {}
+        try { const par = bullet.field("parent").value; rep.sourceOwnerAlive = blkAlive(par) ? blkAlive(par.field(BLK.entField || "jfc").value) : false; } catch (e) {}
+        const dmg = cleanNum(cfg.damage);
+        if (dmg !== null) { try { bullet.field("damage").value = dmg; rep.damage = dmg; } catch (e) { rep.damageError = String(e); } }
+        const rb = blkRb(bullet);
+        const grav = orbit ? 0 : cleanNum(cfg.gravity);
+        if (grav !== null) {
+            try { rb.method("set_gravityScale", 1).invoke(grav); rep.gravity = grav; } catch (e) { rep.gravityError = String(e); }
+        }
+        if (cfg.collision === false) {
+            let n = 0;
+            try { for (const c of blkColliders(bpGoOf(bullet))) { try { c.method("set_enabled", 1).invoke(false); n++; } catch (e) {} } } catch (e) {}
+            rep.collision = n > 0 ? "off (" + n + " colliders disabled)" : "could not disable";
+        }
+        const lifeIn = cleanNum(cfg.life);
+        if (orbit) {
+            const life = lifeIn === null ? 30 : lifeIn;
+            try { bullet.field("dissipateTime").value = life; } catch (e) {}
+            BLK.orbits.push({ bullet, rb, r: rangeIn !== null ? rangeIn : 3, w: speed * Math.PI / 180, phase: Math.atan2(dir.y, dir.x), t0: Date.now() });
+            rep.orbit = { radius: rangeIn !== null ? rangeIn : 3, degPerSec: speed, lifetimeSec: life === 0 ? "forever" : life };
+        } else {
+            if (rangeIn !== null && speed > 0) {
+                try { bullet.field("dissipateTime").value = rangeIn / speed; rep.range = rangeIn; } catch (e) { rep.rangeError = String(e); }
+            }
+            if (lifeIn !== null) {
+                try { bullet.field("dissipateTime").value = lifeIn; rep.lifetimeSec = lifeIn === 0 ? "forever" : lifeIn; } catch (e) { rep.lifeError = String(e); }
+            }
+        }
+        BLK.lastBulletObj = pinObj(bullet);
+        if (cfg.ai !== false) blkPostSpawn(bullet, rb, vel, team, cfg, dir, rep);
+        if (cfg.ai === false) rep.ai = "off (launch behaviour skipped)";
+        BLK.lastBullet = rep;
+        return rep;
+    }
+    function blkPostSpawn(bullet, rb, vel, team, cfg, dir, rep) {
+        if (bpIsA(bullet.class, "LuxurgeBullet")) {
+            try {
+                try { bullet.field("paused").value = false; } catch (e) {}
+                let viaMethod = false;
+                try { const wn = bullet.tryMethod("wn", 0); if (wn) { wn.invoke(); viaMethod = true; } } catch (e) {}
+                if (!viaMethod && rb) { try { rb.method("set_bodyType", 1).invoke(0); } catch (e) { rep.releaseError = String(e); } }
+                if (rb) { try { rb.method("set_linearVelocity", 1).invoke(vel); } catch (e) {} }
+                rep.released = viaMethod ? "wn()" : "manual (paused=false, bodyType=dynamic)";
+                try { rep.bodyType = String(rb.method("get_bodyType", 0).invoke()); } catch (e) {}
+            } catch (e) { rep.releaseError = String(e); }
+        }
+        if (bpIsA(bullet.class, "DroneBullet")) {
+            const ds = cleanNum(cfg.droneSec);
+            const followSec = ds === null ? 3 : ds;
+            BLK.drones.push({ bullet, team, t0: Date.now(), followSec, phase: Math.random() * 6.283, fallback: { x: dir.x, y: dir.y } });
+            rep.drone = { followSec, then: team === 1 ? "charges the nearest enemy" : "charges the player" };
+        }
+    }
+    function blkPostSpawnOverride(bullet, vel, src) {
+        if (!bpLive(bullet)) return;
+        blkTeams();
+        if (!BLK.teamField) BLK.teamField = blkTeamFieldName();
+        let team = 1;
+        try { team = String(src.field(BLK.teamField).value) === String(TeamPlayer) ? 1 : 0; } catch (e) {}
+        const vx = vel.field("x").value, vy = vel.field("y").value, len = Math.sqrt(vx * vx + vy * vy) || 1;
+        const rep = {};
+        blkPostSpawn(bullet, blkRb(bullet), vel, team, {}, { x: vx / len, y: vy / len }, rep);
+        BLK.lastOverride = rep;
+    }
+    async function blkProbeBulletImpl(cfg) {
+        cfg = cfg || {};
+        const nHooks = await runOnMainThread(() => blkInstallReleaseWatch(), 30000);
+        const rep = await runOnMainThread(() => blkSpawnBulletImpl(cfg), 30000);
+        if (!rep || !rep.ok || !BLK.lastBulletObj) return rep;
+        const b = BLK.lastBulletObj, t0 = Date.now();
+        BLK.watch = { handle: String(b.handle), hits: [], t0 };
+        const samples = [];
+        let gone = null;
+        const secs = cleanNum(cfg.probeSec) || 4;
+        for (let i = 0; i < secs * 5; i++) {
+            await new Promise((r) => setTimeout(r, 200));
+            let s;
+            try { s = await runOnMainThread(() => blkSampleBullet(b, t0), 5000); } catch (e) { s = { error: String(e) }; }
+            samples.push(s);
+            if (s && (s.live === false || s.active === false)) { gone = s.t; break; }
+        }
+        const hits = BLK.watch.hits;
+        BLK.watch = null;
+        const keep = samples.length > 14 ? samples.filter((x, i) => i < 4 || i % 3 === 0 || i === samples.length - 1) : samples;
+        return { ok: true, spawn: rep, releaseHooks: nHooks, gone: gone === null ? "still alive after " + secs + "s" : "gone at " + gone + "s", releasedBy: hits, samples: keep };
+    }
+    function blkBlockDefaultsImpl(name) {
+        const want = String(cleanStr(name) || "").trim().toLowerCase();
+        if (!want) return { ok: false, error: "no block" };
+        const list = blkGroundEntries();
+        const found = list.find((e) => e.name.toLowerCase() === want) || list.find((e) => e.name.toLowerCase().indexOf(want) >= 0);
+        if (!found) return { ok: false, error: "block not found" };
+        const d = { ok: true, name: found.name, cls: found.cls };
+        try { const ls = found.go.method("get_transform", 0).invoke().method("get_localScale", 0).invoke(); d.scaleX = Number(ls.field("x").value.toFixed(3)); d.scaleY = Number(ls.field("y").value.toFixed(3)); } catch (e) {}
+        return d;
+    }
+    function blkSetOverrideImpl(name) {
+        const nm = cleanStr(name);
+        if (!nm) {
+            BLK.override.on = false; BLK.override.obj = null; BLK.override.name = null;
+            return { ok: true, override: "off" };
+        }
+        const found = blkFindBullet(nm);
+        if (!found) return { ok: false, error: "bullet \"" + nm + "\" not found" };
+        BLK.override.obj = pinObj(found.obj);
+        BLK.override.name = found.name;
+        BLK.override.on = true;
+        const hooked = npcEnsureBulletHook();
+        return { ok: !!hooked, override: found.name, hooked: !!hooked, note: hooked ? "every new bullet now uses " + found.name + " (teams are kept)" : "bullet spawner hook could not be installed" };
+    }
+
+    function blkGroundEntries() {
+        const out = new Map();
+        const mine = new Set(BLK.spawned.map((g) => { try { return String(g.handle); } catch (e) { return ""; } }));
+        for (const base of ["Ground", "Hazard", "PressurePlate", "BreakableGround"]) {
+            const bk = bpFindClass(base);
+            if (!bk) continue;
+            let all = null;
+            try { all = blkAllOf(bk); } catch (e) { continue; }
+            for (let i = 0; i < all.length; i++) {
+                const c = all.get(i);
+                if (!bpLive(c)) continue;
+                const cls = c.class.name;
+                if (BLK_SKIP.has(cls)) continue;
+                try { if (c.field("isEntityPart").value) continue; } catch (e) {}
+                const go = bpGoOf(c);
+                if (!go || mine.has(String(go.handle))) continue;
+                const raw = tryGetObjectName(go) || cls;
+                const clone = /\(Clone\)$/.test(raw);
+                const nm = raw.replace(/\(Clone\)$/, "").trim();
+                const active = bpActive(go) === true;
+                const prev = out.get(nm);
+                if (!prev || (prev.clone && !clone) || (prev.clone === clone && prev.active && !active)) out.set(nm, { name: nm, cls, base, go, active, clone, rail: BLK_RAIL.has(cls) });
+            }
+        }
+        return Array.from(out.values()).sort((a, b) => a.name < b.name ? -1 : 1);
+    }
+    function blkInstantiate(go, x, y) {
+        ensureSpriteClasses();
+        const OBJ = bpFindClass("UnityEngine.Object");
+        const all = OBJ.methods.filter((m) => m.name === "Instantiate" && !m.isGeneric);
+        const sig = (m) => "(" + m.parameters.map((p) => p.type.name).join(", ") + ")";
+        const V3 = CoreImage.class("UnityEngine.Vector3");
+        const three = all.find((m) => m.parameterCount === 3 && /Vector3/.test(m.parameters[1].type.name) && /Quaternion/.test(m.parameters[2].type.name));
+        if (three) {
+            const q = makeFloatStruct(CoreImage.class("UnityEngine.Quaternion"), { x: 0, y: 0, z: 0, w: 1 });
+            return three.invoke(go, makeFloatStruct(V3, { x, y, z: 0 }), q);
+        }
+        let copy = null;
+        const one = all.find((m) => m.parameterCount === 1);
+        const two = all.find((m) => m.parameterCount === 2 && /Transform/.test(m.parameters[1].type.name));
+        if (one) copy = one.invoke(go);
+        else if (two) copy = two.invoke(go, null);
+        else throw new Error("no usable Instantiate overload; this build has: " + all.map(sig).join(" ; "));
+        if (!bpLive(copy)) return copy;
+        copy.method("get_transform", 0).invoke().method("set_position", 1).invoke(makeFloatStruct(V3, { x, y, z: 0 }));
+        return copy;
+    }
+    function blkSpawnBlockImpl(cfg) {
+        cfg = cfg || {};
+        const want = String(cleanStr(cfg.name) || "").trim().toLowerCase();
+        if (!want) return { ok: false, error: "block name required - use BROWSE (GROUND)" };
+        const list = blkGroundEntries();
+        const found = list.find((e) => e.name.toLowerCase() === want) || list.find((e) => e.name.toLowerCase().indexOf(want) >= 0);
+        if (!found) return { ok: false, error: "block \"" + want + "\" not found" };
+        if (found.rail) return { ok: false, error: found.name + " is a rail block: it needs its rail parent (rail, joints, receptor) set up, which isn't done yet" };
+        const bp = blkBasePos(cfg);
+        if (bp.error) return { ok: false, error: bp.error };
+        const inst = blkInstantiate(found.go, bp.x, bp.y);
+        if (!bpLive(inst)) return { ok: false, error: "Instantiate returned null" };
+        try { inst.method("SetActive", 1).invoke(true); } catch (e) {}
+        try {
+            const sx = cleanNum(cfg.scaleX), sy = cleanNum(cfg.scaleY), ang = cleanNum(cfg.angle);
+            const tr = inst.method("get_transform", 0).invoke();
+            const V3b = CoreImage.class("UnityEngine.Vector3");
+            if (sx !== null || sy !== null) {
+                const ls = tr.method("get_localScale", 0).invoke();
+                const nx = sx !== null ? sx : ls.field("x").value, ny = sy !== null ? sy : ls.field("y").value;
+                tr.method("set_localScale", 1).invoke(makeFloatStruct(V3b, { x: nx, y: ny, z: ls.field("z").value }));
+            }
+            if (ang !== null) tr.method("set_eulerAngles", 1).invoke(makeFloatStruct(V3b, { x: 0, y: 0, z: ang }));
+        } catch (e) { BLK.blockXformError = String(e); }
+        pinObj(inst);
+        BLK.spawned.push(inst);
+        const rep = { ok: true, block: found.name, class: found.cls, position: { x: Number(bp.x.toFixed(2)), y: Number(bp.y.toFixed(2)) }, spawnedTotal: BLK.spawned.length };
+        try { rep.activeInHierarchy = bpActive(inst); } catch (e) {}
+        try { const ls = inst.method("get_transform", 0).invoke().method("get_localScale", 0).invoke(); rep.scale = [Number(ls.field("x").value.toFixed(3)), Number(ls.field("y").value.toFixed(3))]; } catch (e) {}
+        if (BLK.blockXformError) { rep.transformError = BLK.blockXformError; BLK.blockXformError = null; }
+        try { const p = inst.method("get_transform", 0).invoke().method("get_position", 0).invoke(); rep.readBack = { x: Number(p.field("x").value.toFixed(2)), y: Number(p.field("y").value.toFixed(2)) }; } catch (e) {}
+        if (found.cls === "Platform") rep.note = "platform shape is normally sized by worldgen; this is the prefab's default shape";
+        return rep;
+    }
+    function blkClearBlocksImpl() {
+        const OBJ = bpFindClass("UnityEngine.Object");
+        const destroy = OBJ.methods.find((m) => m.name === "Destroy" && m.parameterCount === 1);
+        let n = 0;
+        for (const go of BLK.spawned) { try { destroy.invoke(go); n++; } catch (e) {} }
+        BLK.spawned = [];
+        return { ok: true, destroyed: n };
+    }
+    function blkCatalogImpl(kind) {
+        if (kind === "bullet") {
+            const types = bpTypes();
+            const bullet = types.bases.Bullet;
+            const deep = blkBulletObjectsDeep();
+            console.log("[bullets] catalog: " + deep.length + " bullets (" + blkBulletObjects().length + " loaded directly)" + (BLK.deepTruncated ? " - deep scan hit its time cap" : ""));
+            return deep.map((e) => {
+                let cls = "", dmg = null;
+                try { dmg = e.obj.field("damage").value; } catch (x) {}
+                try { const m = e.obj.field("model").value; if (bullet && bpLive(m)) { const c = getComponentOf(m, bullet.type.object); if (bpLive(c)) cls = c.class.name; } } catch (x) {}
+                return { name: e.name, display: e.name + "  (" + cls + (dmg !== null ? ", dmg " + dmg : "") + (e.via ? ", via " + e.via : "") + ")" };
+            }).sort((a, b) => a.name < b.name ? -1 : 1);
+        }
+        return blkGroundEntries().filter((e) => !e.rail).map((e) => ({ name: e.name, display: e.name + "  (" + e.cls + (e.clone ? ", live copy" : "") + ")" }));
+    }
     rpc.exports = {
         ...FILE_RPC,
         async identifyAt(x, y, viewW, viewH) {
@@ -18947,6 +20285,24 @@ void probeRestore (GumInvocationContext * ic)
             return { ok: true, immortal: NPC.immortal, aiEnabled: NPC.aiEnabled, keepPuppet: NPC.keepPuppet, linkMode: NPC.linkMode, moveSpeed: NPC.moveSpeed, jumpSpeed: NPC.jumpSpeed, steer: NPC.steer, gate: NPC.gate, aimRedirect: NPC.aimRedirect, inputMode: NPC.inputMode, idleMode: NPC.idleMode, steerDist: NPC.steerDist, note: "linkMode applies to the next puppet" };
         },
         npcStatus() { return npcStatus(); },
+        getSpawnCatalog(kind) { return runOnMainThread(() => blkCatalogImpl(kind === "bullet" ? "bullet" : "ground"), 30000).catch((e) => []); },
+        getBulletDefaults(name) { return runOnMainThread(() => blkDefaultsImpl(name), 30000).catch((e) => ({ ok: false, error: String(e) })); },
+        armBulletAim() { return runOnMainThread(() => ({ ok: blkArm() }), 30000).catch((e) => ({ ok: false, error: String(e) })); },
+        spawnBlock(cfg) { return runOnMainThread(() => blkSpawnBlockImpl(cfg), 30000).catch((e) => ({ ok: false, error: String(e) })); },
+        spawnBullet(cfg) { return runOnMainThread(() => blkSpawnBulletImpl(cfg), 30000).catch((e) => ({ ok: false, error: String(e) })); },
+        getGameVersion() {
+            return runOnMainThread(() => {
+                let v = null;
+                try { v = Il2Cpp.application.version; } catch (e) {}
+                if (!v) { try { const r = CoreImage.class("UnityEngine.Application").method("get_version", 0).invoke(); v = r && r.content !== undefined ? r.content : r; } catch (e) {} }
+                return v ? String(v) : "unknown";
+            }, 10000).catch((e) => "unknown");
+        },
+        probeBullet(cfg) { return blkProbeBulletImpl(cfg).catch((e) => ({ ok: false, error: String(e) })); },
+        getBlockDefaults(name) { return runOnMainThread(() => blkBlockDefaultsImpl(name), 30000).catch((e) => ({ ok: false, error: String(e) })); },
+        clearSpawnedBlocks() { return runOnMainThread(() => blkClearBlocksImpl(), 30000).catch((e) => ({ ok: false, error: String(e) })); },
+        setBulletOverride(name) { return runOnMainThread(() => blkSetOverrideImpl(name), 30000).catch((e) => ({ ok: false, error: String(e) })); },
+        blockProbe(filter) { return runOnMainThread(() => blockProbeImpl({ filter: cleanStr(filter) }), 90000).catch((e) => ({ ok: false, error: String(e) })); },
         npcProbe() { return runOnMainThread(() => npcProbe()).catch((e) => ({ ok: false, error: String(e) })); },
         npcArchetypes(filter) {
             if (!SUBSYSTEM.enemy.ready) return { ok: false, error: "enemy subsystem not initialized: " + SUBSYSTEM.enemy.error };
