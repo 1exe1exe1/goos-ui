@@ -70,7 +70,7 @@ function jWrite(p, data, append) {
         if (parent && !parent.exists()) parent.mkdirs();
         const FOS = Java.use("java.io.FileOutputStream");
         let os;
-        try { os = FOS.$new(p, !!append); } catch (e) { throw fsError("EACCES", "can't open for writing: " + p + " (" + e + ")"); }
+        try { os = FOS.$new(p, !!append); } catch (e) { throw fsError("EACCES", "open for write failed: " + p + " (" + e + ")"); }
         try {
             if (buf.length) {
                 const bytes = Java.use("android.util.Base64").decode(buf.toString("base64"), 0);
@@ -84,7 +84,7 @@ function jMkdirs(p) {
         const f = Java.use("java.io.File").$new(p);
         if (f.isDirectory()) return;
         f.mkdirs();
-        if (!f.isDirectory()) throw fsError("EACCES", "can't create folder: " + p);
+        if (!f.isDirectory()) throw fsError("EACCES", "folder creation failed: " + p);
     });
 }
 function jList(p) {
@@ -168,6 +168,8 @@ function writeUserFile(p, data) {
         try { suOk("cat > " + shellQuote(p) + " && chmod 666 " + shellQuote(p), Buffer.isBuffer(data) ? data : Buffer.from(String(data))); } catch (suErr) { throw rootHint(err, suErr); }
     }
 }
+globalThis.readUserFile = readUserFile;
+globalThis.writeUserFile = writeUserFile;
 function listDirUser(dir) {
     dir = absPath(dir);
     try { const l = jList(dir); if (l && l.length) return l; } catch (e) {}
@@ -226,11 +228,11 @@ const __rawLog = function () { try { __androidLogWrite(Array.prototype.join.call
 function __uiRace() {
     if (uiRetryCount < MAX_UI_RETRIES) {
         uiRetryCount++;
-        __rawLog(`[menu] Java bridge wasn't ready yet (attempt ${uiRetryCount}/${MAX_UI_RETRIES}) - retrying menu in 1.5s...`);
+        __rawLog(`[menu] Java bridge not ready (attempt ${uiRetryCount}/${MAX_UI_RETRIES}). Menu retry in 1.5s.`);
         clearTimeout(uiRetryTimer);
         uiRetryTimer = setTimeout(showUi, 1500);
     } else {
-        __rawLog("[menu] Java bridge still not ready after several retries - is the game fully loaded? (the ART update can also cause this: see the 'art' command)");
+        __rawLog("[menu] Java bridge not ready: retry limit reached. Possible causes: game not loaded; ART update (command: art).");
     }
 }
 console.log = function () {
@@ -247,7 +249,7 @@ try {
 
 if (globalThis.CB_OPTS.traceHooks) {
     for (const kind of ["attach", "replace"]) {
-        try { Interceptor[kind] = Interceptor[kind]; } catch (e) { __rawLog("[hook] trace wrapper unavailable for " + kind + " (read-only in this __ENGINE__): " + e); continue; }
+        try { Interceptor[kind] = Interceptor[kind]; } catch (e) { __rawLog("[hook] trace wrapper unavailable: " + kind + " (read-only in this __ENGINE__): " + e); continue; }
         const original = Interceptor[kind].bind(Interceptor);
         Interceptor[kind] = function (target) {
             try { const m = Process.findModuleByAddress(target); __rawLog(`[hook] ${kind} ${m ? m.name + "+0x" + target.sub(m.base).toString(16) : target}`); } catch (e) {}
@@ -261,7 +263,7 @@ globalThis.__coreboundBridgeEvent = function (name, payload) {
     setTimeout(() => { try { handleBridgeEvent(name, payload); } catch (e) { __rawLog("[-] event " + name + " failed: " + e); } }, 0);
 };
 globalThis.__coreboundAgentReady = function () {
-    console.log(`[+] Corebound script ready (stage ${STAGE})` + (STAGE >= 2 ? "; continuing in 2s..." : "; hooks only, no Java and no menu"));
+    console.log(`[+] Corebound script ready (stage ${STAGE})` + (STAGE >= 2 ? "; continuing in 2s" : "; hooks only, no Java and no menu"));
     if (STAGE < 2) return;
     setTimeout(() => {
         console.log("[+] Data folder: " + baseDir());
@@ -402,7 +404,7 @@ Java.perform(function () {
         let polyListener = null;
         function polyFail(e) {
             polyOk = false;
-            if (!polyWarned) { polyWarned = true; console.log("[menu] polygon style off, flat boxes instead: " + e); }
+            if (!polyWarned) { polyWarned = true; console.log("[menu] polygon style disabled, flat style applied: " + e); }
         }
         function polyShape(w, h, c, inset, color, strokeW) {
             const p = JPath.$new();
@@ -490,11 +492,33 @@ Java.perform(function () {
             }
             return view;
         }
+        let switchTap = null;
+        const switchStyled = new Set();
         function styleSwitch(sw, on) {
-            if (!ColorStateListCls) return;
-            const s = Java.cast(sw, Switch);
-            s.setThumbTintList(ColorStateListCls.valueOf(on ? C.hot : C.muted));
-            s.setTrackTintList(ColorStateListCls.valueOf(on ? C.hotDim : C.border));
+            const s = Java.cast(sw, Switch), id = String(s.hashCode());
+            if (!switchStyled.has(id)) {
+                switchStyled.add(id);
+                const none = Java.use("android.graphics.drawable.ColorDrawable").$new(0);
+                s.setThumbDrawable(none);
+                s.setTrackDrawable(none);
+                s.setShowText(false);
+                s.setSwitchMinWidth(0);
+                s.setSwitchPadding(0);
+                s.setGravity(Gravity.CENTER.value);
+                s.setMinHeight(dp(32));
+                padding(s, 9, 0, 9, 0);
+                if (TF_MEDIUM) try { s.setTypeface(TF_MEDIUM); } catch (e) {}
+                if (!switchTap) switchTap = Java.registerClass({
+                    name: "com.corebound.SwitchTap" + Date.now(),
+                    implements: [Java.use("android.view.View$OnClickListener")],
+                    methods: { onClick: function (v) { try { styleSwitch(v, Java.cast(v, Switch).isChecked()); } catch (e) {} } }
+                }).$new();
+                s.setOnClickListener(switchTap);
+            }
+            const base = JString.valueOf(s.getText()).toString().replace(/(^|: )(on|off)$/, "");
+            setText(s, (base ? base + ": " : "") + (on ? "on" : "off"));
+            box(s, C.accentDark, 3, on ? C.accent : C.muted);
+            s.setTextColor(on ? C.accent : C.muted);
         }
         function restyleSwitches(group) {
             const g = Java.cast(group, ViewGroup);
@@ -711,7 +735,7 @@ Java.perform(function () {
             }
             return { ok: ok, sdk: sdk };
         }
-        const FILE_ACCESS_TAGS = ["export.apply", "import.apply", "import.browse", "atlas.export", "atlas.import", "atlas.browse", "audio.export", "audio.import", "audio.browseFile", "font.browseFile", "font.apply"];
+        const FILE_ACCESS_TAGS = ["asset.text.export", "asset.text.import", "export.apply", "import.apply", "import.browse", "atlas.export", "atlas.import", "atlas.browse", "audio.export", "audio.import", "audio.browseFile", "font.browseFile", "font.apply"];
         let fileAsked = false;
         function requestFileAccess() {
             const st = fileAccessState();
@@ -742,10 +766,10 @@ Java.perform(function () {
         function uiStateFile() { return JFile.$new(context.getFilesDir(), JString.$new("cbs-ui.json")); }
         function loadUiStore() {
             if (uiStore) return uiStore;
-            uiStore = { folds: {}, floats: [], scale: null, bubble: null };
+            uiStore = { folds: {}, floats: [], scale: null, bubble: null, sandbox: {} };
             try {
                 const f = uiStateFile();
-                if (f.exists()) { const d = JSON.parse(readTextFile(f)); uiStore = { folds: d.folds || {}, floats: d.floats || [], scale: d.scale || null, bubble: d.bubble || null }; }
+                if (f.exists()) { const d = JSON.parse(readTextFile(f)); uiStore = { folds: d.folds || {}, floats: d.floats || [], scale: d.scale || null, bubble: d.bubble || null, sandbox: d.sandbox || {} }; }
             } catch (e) {}
             return uiStore;
         }
@@ -1144,6 +1168,12 @@ Java.perform(function () {
                 showResult("picker FAILED", String(e));
             }
         }
+        function fieldValueText(v) {
+            if (v === null || v === undefined) return "";
+            if (typeof v === "object") { try { return String(v.field("value__").value); } catch (e) { return ""; } }
+            if (typeof v === "number" && !Number.isInteger(v)) return String(Number(v.toPrecision(7)));
+            return String(v);
+        }
         const RARITY_ENTRIES = [
             { display: "0 - Scrap", value: "0" },
             { display: "1 - Tarnished", value: "1" },
@@ -1191,7 +1221,7 @@ Java.perform(function () {
             { display: "hullStats", value: "hullStats" },
             { display: "weaponStats", value: "weaponStats" },
             { display: "item", value: "item" },
-            { display: "techModule", value: "techModule" }
+            { display: "module", value: "module" }
         ];
         const ENEMY_SPAWN_FIELD_ENTRIES = [
             { display: "weight (float)", value: "weight" },
@@ -1210,6 +1240,9 @@ Java.perform(function () {
             { display: "isHazard (bool)", value: "isHazard" },
             { display: "isSecret (bool)", value: "isSecret" },
             { display: "isRealEnemy (bool)", value: "isRealEnemy" },
+            { display: "maxHealth (float)", value: "maxHealth" },
+            { display: "damage (float)", value: "damage" },
+            { display: "iconScale (float)", value: "iconScale" },
             { display: "enemyName (text)", value: "enemyName" },
             { display: "description (text)", value: "description" }
         ];
@@ -1250,15 +1283,6 @@ Java.perform(function () {
             { display: "L - Left", value: "L" },
             { display: "R - Right", value: "R" }
         ];
-        function buildAsciiEditText(result) {
-            const m = result.meta || {};
-            const lines = [result.ascii, "---",
-                "weight=" + m.weight, "prioritized=" + m.prioritized,
-                "isshort=" + m.isShort, "minsectors=" + m.minSectorsFromEnd];
-            if (m.entrance) lines.push("entrance.side=" + m.entrance.side);
-            (m.exits || []).forEach(function (d, i) { lines.push("exit" + i + ".side=" + d.side); });
-            return lines.join("\\n");
-        }
         function itemRosterEntries(idPrefix) {
             const roster = rpc.exports.getItemRoster();
             if (!Array.isArray(roster)) return [];
@@ -1324,7 +1348,7 @@ Java.perform(function () {
             const FrameLayout = Java.use("android.widget.FrameLayout");
             const ov = FrameLayout.$new(context);
             ov.setBackgroundColor(Color.parseColor("#33000000"));
-            const hint = label("tap something to identify it", 12, C.accent);
+            const hint = label("tap target required", 12, C.accent);
             box(hint, C.accentDark, 3, C.accent);
             padding(hint, 12, 8, 12, 8);
             const hp = FrameLayoutParams.$new(-2, -2, 49);
@@ -1518,7 +1542,7 @@ Java.perform(function () {
             }
             const m = String(target).match(/^([A-Za-z_][A-Za-z0-9_]*)\\.([A-Za-z_][A-Za-z0-9_]*)(?:\\[(\\d+)\\])?$/);
             if (!m) {
-                console.log("[sprite] buildSpritePath: couldn't parse ui target " + target + " into ClassName.fieldName[N] - leaving it as-is, PREVIEW/AUTOFILL will likely reject it");
+                console.log("[sprite] buildSpritePath: ui target parse failed: " + target + "; expected ClassName.fieldName[N]. Value unchanged.");
                 return String(target);
             }
             const [, className, fieldName, idxStr] = m;
@@ -1737,6 +1761,7 @@ Java.perform(function () {
             return b;
         }
 
+        let editImage = null;
         function showImageViewer(bitmap, title) {
             const card = openMedia(title, true);
             const stage = Java.use("android.widget.FrameLayout").$new(context);
@@ -1800,6 +1825,7 @@ Java.perform(function () {
             mediaButton(bar, "ZOOM -", function () { zoomCenter(0.8); });
             mediaButton(bar, "ZOOM +", function () { zoomCenter(1.25); });
             mediaButton(bar, "RESET", reset);
+            if (editImage) mediaButton(bar, "EDIT", function () { closeMedia(); editImage(bitmap); });
             mediaFit = reset;
             stage.post(runner("Fit", function () { if (mediaFit) mediaFit(); }));
         }
@@ -1938,6 +1964,7 @@ Java.perform(function () {
         function spriteCacheDir() { const d = JFile.$new(context.getFilesDir(), JString.$new("cbs-cache")); if (!d.exists()) d.mkdirs(); return d; }
         function spriteCacheClear() {
             spriteMemCache.clear();
+            gxFolders = null;
             try {
                 const list = spriteCacheDir().listFiles();
                 if (list) for (let i = 0; i < list.length; i++) list[i]["delete"]();
@@ -1986,9 +2013,9 @@ Java.perform(function () {
                 const listener = getSpriteBrowserRowListener();
                 const where = spriteBrowserPath.length ? spriteBrowserPath.join("/") : "everything";
                 let res;
-                try { res = rpc.exports.spriteSearch(spriteBrowserPath, q); } catch (e) { res = { ok: false, error: String(e) }; }
+                try { res = gxOwnsPath(spriteBrowserPath) && spriteBrowserPath[0] !== "Main" ? rpc.exports.gxSearch(spriteBrowserPath, q) : rpc.exports.spriteSearch(spriteBrowserPath, q); } catch (e) { res = { ok: false, error: String(e) }; }
                 if (!res || !res.ok) { addSpriteBrowserRow("[-] " + ((res && res.error) || "search failed") + "  (tap to go back)", JSON.stringify({ t: "refresh" }), C.muted, listener); return; }
-                if (spriteBrowserStatus) spriteBrowserStatus.setText(JString.$new(res.results.length + " result(s) for " + q + " in " + where + (res.partial ? "  (partial, narrow it)" : "")));
+                if (spriteBrowserStatus) spriteBrowserStatus.setText(JString.$new(res.results.length + " result(s) for " + q + " in " + where + (res.partial ? "  (partial result)" : "")));
                 addSpriteBrowserRow("<- back to " + where, JSON.stringify({ t: "back" }), C.muted, listener);
                 res.results.forEach(function (r) {
                     const entry = r.leaf ? { t: "leaf", key: r.path[r.path.length - 1], full: r.path, resolvesTo: r.resolvesTo } : { t: "goto", path: r.path };
@@ -2059,6 +2086,11 @@ Java.perform(function () {
                     spritePins = spritePins.filter(function (x) { return x.path.join("/") !== upKey; });
                     saveSpriteStore();
                     renderSpriteBrowserLevel(false);
+                } else if (entry.t === "noop") {
+                    return;
+                } else if (entry.t === "gxmore") {
+                    gxView.shown += GX_PAGE;
+                    gxLoad(gxView.token, false);
                 } else if (entry.t === "leaf") {
                     rememberSpritePick(entry.resolvesTo, entry.key);
                     if (spriteBrowserOnLeaf) spriteBrowserOnLeaf(entry.resolvesTo, entry.full || spriteBrowserPath.concat([entry.key]));
@@ -2219,12 +2251,13 @@ Java.perform(function () {
                 spriteBrowserBar.addView(v, margins(params(0, dp(32), 1), 0, 0, 3, 0));
             };
             if (spriteBrowserPath.length > 0) addBtn("UP", { t: "up" }, C.text);
-            addBtn("REFRESH", { t: "refresh" }, C.text);
+            const gxMode = spriteBrowserMode === "assets" && gxOwnsPath(spriteBrowserPath);
+            if (!gxMode) addBtn("REFRESH", { t: "refresh" }, C.text);
             const pinKey = spriteBrowserPath.join("/");
             const pinned = spritePins.some(function (x) { return x.path.join("/") === pinKey; });
             if (spriteBrowserPath.length > 0) addBtn(pinned ? "UNPIN" : "PIN", pinned ? { t: "unpin", path: spriteBrowserPath } : { t: "pin" }, C.accent);
             if (spriteBrowserMode === "assets" && spriteBrowserOnFolder && spriteBrowserPath.length > 0) addBtn("USE FOLDER", { t: "folder" }, C.accent);
-            if (spriteBrowserMode === "assets") addBtn("CACHE", { t: "clearcache" }, C.muted);
+            if (spriteBrowserMode === "assets" && !gxMode) addBtn("CACHE", { t: "clearcache" }, C.muted);
             addBtn("X", { t: "close" }, C.muted);
             spriteBrowserTabs.removeAllViews();
             [["browse", "BROWSE"], ["pinned", "PINNED " + spritePins.length], ["recent", "RECENT " + spriteRecents.length]].forEach(function (tb) {
@@ -2270,7 +2303,7 @@ Java.perform(function () {
             ctx.shown += batch.nodes.length;
             setBrowserStatus(browserStatusText(ctx));
             if (ctx.total === 0) {
-                const empty = label("(nothing here)", 10, C.muted);
+                const empty = label("(empty)", 10, C.muted);
                 padding(empty, 8, 8, 8, 8);
                 spriteBrowserList.addView(empty, params(-1, -2));
                 return;
@@ -2316,6 +2349,7 @@ Java.perform(function () {
             }
             if (spriteBrowserMode === "files") { renderFileLevel(); return; }
             ensureSpriteCache();
+            if (gxOwnsPath(spriteBrowserPath)) { gxRender(token); return; }
             const path = spriteBrowserPath.slice();
             const cached = fresh ? null : spriteCacheGet(path);
             const ctx = { path: path, shown: 0, total: 0, cached: cached, collected: [], cacheable: false, sig: "", fresh: !!fresh, note: "" };
@@ -2380,6 +2414,167 @@ Java.perform(function () {
                 showResult("sprite browser FAILED", String(e));
             }
         }
+        const GX_PAGE = 40;
+        let gxView = null;
+        let gxFolders = null;
+        let gxSaveRunnable = null;
+        const GX_MAX_FOLDERS = 1500;
+        let gxTimer = null;
+        let gxTimerRunnable = null;
+        let gxLongListener = null;
+        let gxIndexLoaded = false;
+        let gxScrollRunnable = null;
+        let gxScrollTo = [null, 0];
+        function gxOwnsPath(path) { return path.length === 0 || ["Main", "Scene", "Resources", "Objects", "Classes"].indexOf(path[0]) >= 0; }
+        function gxOnUi(fn) { Java.perform(function () { Java.scheduleOnMainThread(fn); }); }
+        function gxLongClick() {
+            if (gxLongListener) return gxLongListener;
+            gxLongListener = Java.registerClass({
+                name: "com.corebound.GxLong" + Date.now(),
+                implements: [Java.use("android.view.View$OnLongClickListener")],
+                methods: {
+                    onLongClick: [{ returnType: "boolean", argumentTypes: ["android.view.View"], implementation: function (v) {
+                        try {
+                            const entry = JSON.parse(JString.valueOf(v.getTag()).toString());
+                            const path = entry.full || spriteBrowserPath.concat([entry.key]);
+                            handleSpriteBrowserEntry({ t: "goto", path: path });
+                        } catch (e) { console.log("[browser] long press failed: " + e); }
+                        return true;
+                    } }]
+                }
+            }).$new();
+            return gxLongListener;
+        }
+        function gxRow(n) {
+            const listener = getSpriteBrowserRowListener();
+            if (n.kind === "value" && !n.resolvesTo) { addSpriteBrowserRow(n.label, JSON.stringify({ t: "noop" }), C.muted, listener); return; }
+            if (!n.leaf) { addSpriteBrowserRow("▸ " + n.label, JSON.stringify({ t: "dir", key: n.key }), C.text, listener); return; }
+            addSpriteBrowserRow(browserGlyph(n.kind) + n.label, JSON.stringify({ t: "leaf", key: n.key, resolvesTo: n.resolvesTo }), C.accent, listener);
+            try { spriteBrowserList.getChildAt(spriteBrowserList.getChildCount() - 1).setOnLongClickListener(gxLongClick()); }
+            catch (e) { console.log("[browser] hold-to-open unavailable: " + e); }
+        }
+        function gxFoldersFile() { return JFile.$new(spriteCacheDir(), JString.$new("folders.json")); }
+        function gxFolderCache() {
+            if (gxFolders) return gxFolders;
+            gxFolders = {};
+            try { const f = gxFoldersFile(); if (f.exists()) gxFolders = JSON.parse(readTextFile(f)); }
+            catch (e) { console.log("[browser] folder cache unreadable, starting over: " + e); }
+            return gxFolders;
+        }
+        function gxRemember(path, res) {
+            if (res.nodes.some(function (n) { return n.key === "(scanning)"; })) return;
+            const all = gxFolderCache(), key = path.join("/");
+            delete all[key];
+            all[key] = { total: res.total, sig: res.sig, nodes: res.nodes };
+            const keys = Object.keys(all);
+            for (let i = 0; i < keys.length - GX_MAX_FOLDERS; i++) delete all[keys[i]];
+            if (!gxSaveRunnable) gxSaveRunnable = Java.registerClass({
+                name: "com.corebound.GxSave" + Date.now(),
+                implements: [Java.use("java.lang.Runnable")],
+                methods: { run: function () {
+                    try { writeTextFile(gxFoldersFile(), JSON.stringify(gxFolders)); }
+                    catch (e) { console.log("[browser] folder cache write failed: " + e); }
+                } }
+            }).$new();
+            gxTimer.removeCallbacks(gxSaveRunnable);
+            gxTimer.postDelayed(gxSaveRunnable, 1500);
+        }
+        function gxStatus(extra) {
+            if (!gxView) return;
+            const where = gxView.path.length ? gxView.path.join("/") : "Game";
+            setBrowserStatus(where + "  -  " + gxView.total + (extra ? "  -  " + extra : ""));
+        }
+        function gxDraw(res) {
+            const scroll = spriteBrowserList.getParent();
+            const ScrollViewClass = Java.use("android.widget.ScrollView");
+            const view = scroll ? Java.cast(scroll, ScrollViewClass) : null;
+            const y = view ? view.getScrollY() : 0;
+            spriteBrowserList.removeAllViews();
+            res.nodes.forEach(function (n) {
+                try { gxRow(n); }
+                catch (e) { console.log("[browser] row failed (" + n.label + "): " + e); }
+            });
+            if (!res.total) addSpriteBrowserRow("empty", JSON.stringify({ t: "noop" }), C.muted, getSpriteBrowserRowListener());
+            if (res.total > res.nodes.length) addSpriteBrowserRow("more  (" + (res.total - res.nodes.length) + ")", JSON.stringify({ t: "gxmore" }), C.muted, getSpriteBrowserRowListener());
+            if (!view || y <= 0) return;
+            gxScrollTo = [view, y];
+            if (!gxScrollRunnable) gxScrollRunnable = Java.registerClass({
+                name: "com.corebound.GxScroll" + Date.now(),
+                implements: [Java.use("java.lang.Runnable")],
+                methods: { run: function () { gxScrollTo[0].scrollTo(0, gxScrollTo[1]); } }
+            }).$new();
+            view.post(gxScrollRunnable);
+        }
+        function gxLoad(token, quiet) {
+            const v = gxView;
+            if (!v || v.busy === token || token !== spriteBrowserToken) return;
+            v.busy = token;
+            rpc.exports.gxRequest(v.path, 0, v.shown, function (res) {
+                gxOnUi(function () {
+                    if (v !== gxView || token !== spriteBrowserToken || !spriteBrowserList) return;
+                    v.busy = 0;
+                    try {
+                        if (!res.ok) {
+                            if (quiet) return gxStatus(res.error);
+                            spriteBrowserList.removeAllViews();
+                            addSpriteBrowserRow("[-] " + res.error, JSON.stringify({ t: "up" }), C.muted, getSpriteBrowserRowListener());
+                            return;
+                        }
+                        v.total = res.total;
+                        if (res.sig !== v.sig) {
+                            gxDraw(res);
+                            v.sig = res.sig;
+                            gxRemember(v.path, res);
+                        }
+                        gxStatus("");
+                    } catch (e) { console.log("[browser] draw failed: " + e); }
+                });
+            });
+        }
+        function gxIndexFile() { return JFile.$new(spriteCacheDir(), JString.$new("_gxindex.json")); }
+        function gxStartIndex() {
+            try {
+                if (!gxIndexLoaded) {
+                    gxIndexLoaded = true;
+                    const f = gxIndexFile();
+                    if (f.exists()) rpc.exports.gxIndexLoad(JSON.parse(readTextFile(f)));
+                }
+                rpc.exports.gxIndexStart(function (res) {
+                    gxOnUi(function () {
+                        try {
+                            if (!res.ok) { console.log("[browser] index failed: " + res.error); return; }
+                            writeTextFile(gxIndexFile(), JSON.stringify(rpc.exports.gxIndexDump()));
+                            console.log("[browser] index ready: " + res.size + " paths");
+                        } catch (e) { console.log("[browser] index save failed: " + e); }
+                    });
+                });
+            } catch (e) { console.log("[browser] index start failed: " + e); }
+        }
+        function gxTick() {
+            const v = gxView;
+            if (!v || !spriteBrowserPopup || v.token !== spriteBrowserToken || spriteBrowserTab !== "browse") return;
+            gxLoad(v.token, true);
+            gxTimer.postDelayed(gxTimerRunnable, 1000);
+        }
+        function gxRender(token) {
+            const path = spriteBrowserPath.slice();
+            gxView = { path: path, token: token, shown: GX_PAGE, total: 0, sig: "", busy: 0 };
+            const cached = gxFolderCache()[path.join("/")];
+            if (cached) { gxView.total = cached.total; gxView.sig = cached.sig; gxView.shown = Math.max(GX_PAGE, cached.nodes.length); gxDraw(cached); gxStatus("cached"); }
+            else gxStatus("loading...");
+            gxStartIndex();
+            if (!gxTimer) {
+                gxTimer = Java.use("android.os.Handler").$new(Java.use("android.os.Looper").getMainLooper());
+                gxTimerRunnable = Java.registerClass({
+                    name: "com.corebound.GxTick" + Date.now(),
+                    implements: [Java.use("java.lang.Runnable")],
+                    methods: { run: function () { try { gxTick(); } catch (e) { console.log("[browser] refresh failed: " + e); } } }
+                }).$new();
+            }
+            gxTimer.removeCallbacks(gxTimerRunnable);
+            gxLoad(token, false);
+            gxTimer.postDelayed(gxTimerRunnable, 1000);
+        }
         function filesDirOf(path) { return "/" + path.join("/"); }
         function joinDir(dirStr, name) { return (dirStr === "/" ? "" : dirStr) + "/" + name; }
         function fileExtOk(name) {
@@ -2408,7 +2603,7 @@ Java.perform(function () {
             dirs.forEach(function (d) { addSpriteBrowserRow("▸ " + d.name, JSON.stringify({ t: "dir", key: d.name }), C.text, listener); });
             files.forEach(function (f) { addSpriteBrowserRow("▪ " + f.name, JSON.stringify({ t: "fleaf", p: joinDir(dirStr, f.name) }), C.accent, listener); });
             if (dirs.length === 0 && files.length === 0) {
-                const empty = label("(nothing here - no folders or " + fileBrowserExts.join(" / ") + " files)", 10, C.muted);
+                const empty = label("(empty - no folders or " + fileBrowserExts.join(" / ") + " files)", 10, C.muted);
                 padding(empty, 8, 8, 8, 8);
                 spriteBrowserList.addView(empty, params(-1, -2));
             }
@@ -2443,7 +2638,7 @@ Java.perform(function () {
                     }
                 };
                 walk(baseDir, "", 0);
-                setBrowserStatus(found.length + " result(s) for " + q + " in " + baseDir + (partial ? "  (partial, narrow it)" : ""));
+                setBrowserStatus(found.length + " result(s) for " + q + " in " + baseDir + (partial ? "  (partial result)" : ""));
                 addSpriteBrowserRow("<- back to " + baseDir, JSON.stringify({ t: "back" }), C.muted, listener);
                 found.forEach(function (r) {
                     const entry = r.dir ? { t: "goto", path: base.concat(r.rel.split("/")) } : { t: "fleaf", p: joinDir(baseDir, r.rel) };
@@ -2545,7 +2740,7 @@ Java.perform(function () {
             }
             const nodes = result.nodes || [];
             if (nodes.length === 0) {
-                const empty = label("(nothing here)", 10, C.muted);
+                const empty = label("(empty)", 10, C.muted);
                 padding(empty, 8, 8, 8, 8);
                 enemyPathBrowserList.addView(empty, params(-1, -2));
                 return;
@@ -2628,7 +2823,7 @@ Java.perform(function () {
             }
             const nodes = result.nodes || [];
             if (nodes.length === 0) {
-                const empty = label("(nothing here)", 10, C.muted);
+                const empty = label("(empty)", 10, C.muted);
                 padding(empty, 8, 8, 8, 8);
                 worldRoomBrowserList.addView(empty, params(-1, -2));
                 return;
@@ -2836,9 +3031,9 @@ Java.perform(function () {
             const itemStatNameRow = row(itemStat);
             itemStatNameRow.addView(itemStatName.view, itemStatName.lp);
             itemStatNameRow.addView(action("▲", "picker.itemStatName", C.muted), margins(params(dp(30), dp(38)), 0, 0, 4, 0));
-            itemStatNameRow.addView(action("LOAD", "itemstat.load"), params(dp(64), dp(38)));
+            itemStatNameRow.addView(action("DUMP", "itemstat.load"), params(dp(64), dp(38)));
             const itemStatFieldRow = row(itemStat);
-            const itemStatGroup = input("hullStats/weaponStats/item/techModule", 1);
+            const itemStatGroup = input("hullStats/weaponStats/item/module", 1);
             itemStatFieldRow.addView(itemStatGroup.view, itemStatGroup.lp);
             itemStatFieldRow.addView(action("▲", "picker.itemStatGroup", C.muted), margins(params(dp(26), dp(38)), 0, 0, 4, 0));
             const itemStatValueRow = row(itemStat);
@@ -2870,6 +3065,26 @@ Java.perform(function () {
             const damageScale = input("Damage scale", 1);
             enemyRow2.addView(contactDamage.view, contactDamage.lp);
             enemyRow2.addView(damageScale.view, damageScale.lp);
+            const enemyRow3 = row(enemy);
+            const knockResist = input("Knockback resist", 1);
+            const enemyBulletSpeed = input("Bullet speed", 1);
+            enemyRow3.addView(knockResist.view, knockResist.lp);
+            enemyRow3.addView(enemyBulletSpeed.view, enemyBulletSpeed.lp);
+            const enemyRow4 = row(enemy);
+            const enemySize = input("Size x", 1);
+            const targetRange = input("Target range", 1);
+            enemyRow4.addView(enemySize.view, enemySize.lp);
+            enemyRow4.addView(targetRange.view, targetRange.lp);
+            const enemyExtraRow = row(enemy);
+            const enemyExtra = input("Extra: Class.field=value, ...", 1);
+            enemyExtraRow.addView(enemyExtra.view, enemyExtra.lp);
+            enemyExtraRow.addView(action("▲", "picker.enemyExtra", C.muted), margins(params(dp(26), dp(38)), 0, 0, 0, 0));
+            const enemyBoosted = Switch.$new(context);
+            setText(enemyBoosted, "boosted");
+            ts(enemyBoosted, 11);
+            enemyBoosted.setTextColor(C.text);
+            enemyBoosted.setChecked(false);
+            enemy.addView(enemyBoosted, margins(params(-1, -2), 0, 0, 0, 3));
             const broken = Switch.$new(context);
             setText(broken, "broken");
             ts(broken, 11);
@@ -2922,7 +3137,7 @@ Java.perform(function () {
             const enemyCfgPathRow = row(enemyCfg);
             enemyCfgPathRow.addView(enemyCfgPath.view, enemyCfgPath.lp);
             enemyCfgPathRow.addView(action("BROWSE", "picker.enemyCfgBrowse", C.muted), margins(params(dp(78), dp(38)), 0, 0, 4, 0));
-            enemyCfgPathRow.addView(action("LOAD", "enemycfg.load"), params(dp(64), dp(38)));
+            enemyCfgPathRow.addView(action("DUMP", "enemycfg.load"), params(dp(64), dp(38)));
             const enemyCfgFieldRow = row(enemyCfg);
             const enemyCfgField = input("weight/.../isHazard/isSecret/isRealEnemy/enemyName/description", 1);
             const enemyCfgValue = input("New value (number, true/false, or text for enemyName/description)", 1);
@@ -2939,7 +3154,7 @@ Java.perform(function () {
             const etPathRow = row(enemyText);
             etPathRow.addView(etPath.view, etPath.lp);
             etPathRow.addView(action("BROWSE", "picker.enemyTextBrowse", C.muted), margins(params(dp(78), dp(38)), 0, 0, 4, 0));
-            etPathRow.addView(action("LOAD", "enemytext.load"), params(dp(64), dp(38)));
+            etPathRow.addView(action("DUMP", "enemytext.load"), params(dp(64), dp(38)));
             const etLocRow = row(enemyText);
             const etKind = input("stat / attribute", 1);
             const etRow = input("Row", undefined, INPUT_W);
@@ -2953,7 +3168,7 @@ Java.perform(function () {
             etFieldRow.addView(etField.view, etField.lp);
             etFieldRow.addView(action("▲", "picker.enemyTextField", C.muted), margins(params(dp(26), dp(38)), 0, 0, 0, 0));
             const etValueRow = row(enemyText);
-            const etValue = input("Value (text; also the value text when ADDing)", 1);
+            const etValue = input("Value (text)", 1);
             etValueRow.addView(etValue.view, etValue.lp);
             const etEditRow = row(enemyText);
             etEditRow.addView(action("APPLY FIELD", "enemytext.apply"), margins(params(0, dp(36), 1), 0, 0, 4, 0));
@@ -2965,6 +3180,11 @@ Java.perform(function () {
             etAddRow.addView(etAddType.view, etAddType.lp);
             etAddRow.addView(action("▲", "picker.enemyTextType", C.muted), margins(params(dp(26), dp(38)), 0, 0, 4, 0));
             etAddRow.addView(etAddName.view, etAddName.lp);
+            const etAddValueRow = row(enemyText);
+            const etAddRowIndex = input("ADD: row", undefined, INPUT_W);
+            const etAddValue = input("ADD: value", 1);
+            etAddValueRow.addView(etAddRowIndex.view, margins(params(INPUT_W, dp(38)), 0, 0, 4, 0));
+            etAddValueRow.addView(etAddValue.view, etAddValue.lp);
             const etAddRow2 = row(enemyText);
             const etAddColor = input("ADD: color (optional, #RRGGBB)", 1);
             etAddRow2.addView(etAddColor.view, margins(etAddColor.lp, 0, 0, 4, 0));
@@ -2974,17 +3194,28 @@ Java.perform(function () {
             buildStage = stg("create sandbox controls");
             const sandbox = section("SANDBOX", "Enemy laboratory");
             const sandboxEnabled = Switch.$new(context);
-            setText(sandboxEnabled, "sandbox mode (enables manual spawning below)");
+            setText(sandboxEnabled, "sandbox mode");
             ts(sandboxEnabled, 11);
             sandboxEnabled.setTextColor(C.text);
             sandboxEnabled.setChecked(false);
             sandbox.addView(sandboxEnabled, margins(params(-1, -2), 0, 0, 0, 4));
-            const sandboxAutoKill = Switch.$new(context);
-            setText(sandboxAutoKill, "auto-kill natural spawns");
-            ts(sandboxAutoKill, 11);
-            sandboxAutoKill.setTextColor(C.text);
-            sandboxAutoKill.setChecked(false);
-            sandbox.addView(sandboxAutoKill, margins(params(-1, -2), 0, 0, 0, 4));
+            const sbModePage = LinearLayout.$new(context);
+            sbModePage.setOrientation(LinearLayout.VERTICAL.value);
+            const sbModeSwitches = [["immortal", "immortal"], ["oneTap", "one-tap kill"], ["noEnemies", "no natural enemies"], ["hidePlayer", "hide player"],
+                ["fly", "fly"], ["noclip", "noclip"], ["freecam", "freecam"], ["hideUi", "hide ui"], ["stopTime", "stop time"], ["breakTap", "tap to break"]].map(function (def) {
+                const view = Switch.$new(context);
+                setText(view, def[1]);
+                ts(view, 11);
+                view.setTextColor(C.text);
+                view.setChecked(!!loadUiStore().sandbox[def[0]]);
+                sbModePage.addView(view, margins(params(-1, -2), 0, 0, 0, 4));
+                return { key: def[0], view: view };
+            });
+            const flySpeedRow = row(sbModePage);
+            const flySpeedInput = input("Fly speed (blank = hull's own)", 1);
+            if (loadUiStore().sandbox.flySpeed) setEditableText(flySpeedInput.view, String(loadUiStore().sandbox.flySpeed));
+            flySpeedRow.addView(flySpeedInput.view, flySpeedInput.lp);
+            flySpeedRow.addView(action("SET", "sandbox.flyspeed", C.accent), params(dp(56), dp(34)));
             const sandboxKillRow = row(sandbox);
             sandboxKillRow.addView(action("KILL ALL TRACKED", "sandbox.killall", C.danger), params(0, dp(34), 1));
             sandboxKillRow.addView(action("KILL ONE", "sandbox.killone", C.accent), margins(params(0, dp(34), 1), 4, 0, 0, 0));
@@ -2992,7 +3223,7 @@ Java.perform(function () {
             let bulletFollow = true;
             let bulletOverrideOn = false;
             const sbCatRow = row(sandbox);
-            const sbCatEnemy = action("[ENEMY]", "sb.cat.enemy", C.accent);
+            const sbCatEnemy = action("ENEMY", "sb.cat.enemy", C.accent);
             const sbCatGround = action("GROUND", "sb.cat.ground", C.muted);
             const sbCatBullet = action("BULLET", "sb.cat.bullet", C.muted);
             sbCatRow.addView(sbCatEnemy, margins(params(0, dp(30), 1), 0, 0, 3, 0));
@@ -3036,7 +3267,7 @@ Java.perform(function () {
             bulletRow2.addView(bulletOverBtn, margins(params(0, dp(34), 1), 0, 0, 3, 0));
             bulletRow2.addView(bulletAngle.view, bulletAngle.lp);
             const bulletRow4 = row(sandbox);
-            const bulletLife = input("Time s (0 = forever)", 1);
+            const bulletLife = input("Time s / charge/fire", 1);
             const bulletDroneSec = input("Drone follow s (3)", 1);
             const bulletProbeBtn = action("PROBE", "bullet.probe", C.muted);
             bulletRow4.addView(bulletLife.view, bulletLife.lp);
@@ -3096,9 +3327,11 @@ Java.perform(function () {
                 vis(bulletRow4, m === "bullet");
                 vis(blockRow, m === "ground");
                 vis(groundRow, m === "ground");
-                setText(sbCatEnemy, m === "enemy" ? "[enemy]" : "enemy");
-                setText(sbCatGround, m === "ground" ? "[ground]" : "ground");
-                setText(sbCatBullet, m === "bullet" ? "[bullet]" : "bullet");
+                [[sbCatEnemy, "enemy"], [sbCatGround, "ground"], [sbCatBullet, "bullet"]].forEach(function (pair) {
+                    const on = m === pair[1];
+                    box(pair[0], C.accentDark, 3, on ? C.accent : C.muted);
+                    pair[0].setTextColor(on ? C.accent : C.muted);
+                });
                 try {
                     sandboxName.view.setHint(m === "ground" ? "block name (BROWSE): Loadstrider, MagmaPlatform, HangingMine..." : (m === "bullet" ? "bullet name (BROWSE): AmpBullet, MortarBomb..." : "enemies/Box, proxyEnemies/Broken Scraplash, or id:hanging_mine"));
                 } catch (e) {}
@@ -3214,6 +3447,24 @@ Java.perform(function () {
             blkRow.addView(blkFilter.view, blkFilter.lp);
             blkRow.addView(action("PROBE", "blocks.probe", C.muted), params(dp(66), dp(36)));
             body.addView(blk, margins(params(-1, -2), 0, 0, 0, 8));
+            const beamSec = section("GHOST WEAPONS", "Run a Nova, Siphon or Annihilator cannon with nothing equipped");
+            const beamInput = function (parent, hint) { const f = input(hint, 1); parent.addView(f.view, f.lp); return f; };
+            const beamRowA = row(beamSec);
+            const beamSeconds = beamInput(beamRowA, "seconds (0 = keep)"), beamDamage = beamInput(beamRowA, "damage (auto)"), beamCooldown = beamInput(beamRowA, "cooldown (auto)");
+            const beamCall = function (promise) {
+                Promise.resolve(promise).then(function (r) { Java.scheduleOnMainThread(function () { showResult("beam", JSON.stringify(r, null, 2)); }); })
+                    .catch(function (e) { Java.scheduleOnMainThread(function () { showResult("beam FAILED", String(e)); }); });
+            };
+            const beamFireRow = row(beamSec);
+            ["Nova", "Siphon", "Annihilator", "stop"].forEach(function (kind) {
+                const b = action(kind === "Annihilator" ? "CANNON" : kind.toUpperCase(), "beam.fire", kind === "stop" ? C.muted : C.accent);
+                onTap(b, function () {
+                    if (kind === "stop") { beamCall(rpc.exports.stopBeams()); return; }
+                    beamCall(rpc.exports.spawnBeam({ kind: kind, duration: textValue(beamSeconds.view), damage: textValue(beamDamage.view), cooldown: textValue(beamCooldown.view) }));
+                });
+                beamFireRow.addView(b, margins(params(0, dp(38), 1), 2, 0, 2, 0));
+            });
+            body.addView(beamSec, margins(params(-1, -2), 0, 0, 0, 8));
             let npcSuppressToggle = false;
             function npcOptionsPayload() {
                 return {
@@ -3224,7 +3475,7 @@ Java.perform(function () {
             }
             body = tabBodies.sprites;
             buildStage = stg("create sprite preview controls");
-            const sprite = section("ASSET", "Preview, export and import any image asset (sprites, atlases, textures)");
+            const sprite = section("ASSETS", "Pick anything: images, sounds, fonts, text");
             const spriteTapRow = row(sprite);
             const tapPickBtn = action("TAP TO IDENTIFY", "tap.pick");
             spriteTapRow.addView(tapPickBtn, params(0, dp(34), 1));
@@ -3233,15 +3484,18 @@ Java.perform(function () {
             const spritePathRow = row(sprite);
             spritePathRow.addView(spritePath.view, spritePath.lp);
             spritePathRow.addView(action("BROWSE", "picker.spriteBrowse", C.muted), params(dp(70), dp(36)));
+            const imageBox = LinearLayout.$new(context);
+            imageBox.setOrientation(LinearLayout.VERTICAL.value);
+            sprite.addView(imageBox, params(-1, -2));
             const spriteX = input("X", 1), spriteY = input("Y", 1), spriteWidth = input("W", 1), spriteHeight = input("H", 1);
-            const spriteRegionRows = [row(sprite), row(sprite)], spriteRegionButtons = [];
+            const spriteRegionRows = [row(imageBox), row(imageBox)], spriteRegionButtons = [];
             [[spriteX, "picker.spriteX"], [spriteY, "picker.spriteY"], [spriteWidth, "picker.spriteWidth"], [spriteHeight, "picker.spriteHeight"]].forEach(function (pair, i) {
                 const regionButton = action("▲", pair[1], C.muted);
                 spriteRegionButtons.push(regionButton);
                 spriteRegionRows[i >> 1].addView(pair[0].view, pair[0].lp);
                 spriteRegionRows[i >> 1].addView(regionButton, margins(params(dp(24), dp(38)), 0, 0, i % 2 ? 0 : 6, 0));
             });
-            const spriteModeRow = row(sprite);
+            const spriteModeRow = row(imageBox);
             const assetModes = ["preview", "export", "import"];
             const assetModeButtons = {};
             assetModes.forEach(function (m, i) {
@@ -3266,7 +3520,7 @@ Java.perform(function () {
             const makeModeArea = function () {
                 const area = LinearLayout.$new(context);
                 area.setOrientation(LinearLayout.VERTICAL.value);
-                sprite.addView(area, params(-1, -2));
+                imageBox.addView(area, params(-1, -2));
                 return area;
             };
             const previewArea = makeModeArea();
@@ -3289,7 +3543,7 @@ Java.perform(function () {
             const importPreviewRow = importParts.row, importPreview = importParts.image, importCaption = importParts.caption;
             const importTargetPath = input("", 1), exportTargetPath = input("", 1);
             const exportX = input("", 1), exportY = input("", 1), exportWidth = input("", 1), exportHeight = input("", 1);
-            const spritePreviewAction = row(sprite);
+            const spritePreviewAction = row(imageBox);
             spritePreviewAction.addView(action("AUTOFILL", "sprite.autofill", C.muted), params(dp(84), dp(34)));
             spritePreviewAction.addView(action("PREVIEW", "sprite.preview"), margins(params(0, dp(34), 1), 4, 0, 0, 0));
             spritePreviewAction.addView(action("EXPORT", "export.apply"), margins(params(0, dp(34), 1), 4, 0, 0, 0));
@@ -3318,8 +3572,13 @@ Java.perform(function () {
             body.addView(sprite, margins(params(-1, -2), 0, 0, 0, 6));
             const tapPickInto = function (value) {
                 if (String(value).indexOf("font:") === 0) {
-                    setEditableText(fontTarget.view, String(value).slice(5));
-                    showResult("font target", String(value).slice(5) + "  - open the FONT section, pick a TTF and IMPORT FONT");
+                    setEditableText(spritePath.view, String(value).slice(5));
+                    inspectHandler.postDelayed(Java.registerClass({
+                        name: "com.corebound.AssetFont" + Date.now(),
+                        implements: [Java.use("java.lang.Runnable")],
+                        methods: { run: function () { showAssetKind("font", false); } }
+                    }).$new(), 400);
+                    showResult("font target", String(value).slice(5) + "  - pick a TTF and IMPORT FONT");
                     return;
                 }
                 setEditableText(spritePath.view, value);
@@ -3346,7 +3605,8 @@ Java.perform(function () {
             atlasAction.addView(action("IMPORT", "atlas.import"), margins(params(0, dp(36), 1), 4, 0, 0, 0));
             body.addView(spriteAtlas, margins(params(-1, -2), 0, 0, 0, 8));
             buildStage = stg("create font controls");
-            const fontSec = section("FONT", "Replace a font with a TTF / OTF");
+            const fontSec = LinearLayout.$new(context);
+            fontSec.setOrientation(LinearLayout.VERTICAL.value);
             const fontTarget = input("Fonts/Fields/SettingsManager/settingFont  |  Fonts/Loaded/<name>  |  Fonts/All  |  Scene/<text object>", 1);
             const fontTargetRow = row(fontSec);
             fontTargetRow.addView(fontTarget.view, fontTarget.lp);
@@ -3363,9 +3623,10 @@ Java.perform(function () {
             const fontActionRow = row(fontSec);
             fontActionRow.addView(action("ATLAS", "font.preview", C.muted), params(dp(70), dp(36)));
             fontActionRow.addView(action("IMPORT FONT", "font.apply"), margins(params(0, dp(36), 1), 4, 0, 0, 0));
-            body.addView(fontSec, margins(params(-1, -2), 0, 0, 0, 8));
+            sprite.addView(fontSec, params(-1, -2));
             buildStage = stg("create audio controls");
-            const audioSec = section("AUDIO", "Play, export and replace loaded audio clips");
+            const audioSec = LinearLayout.$new(context);
+            audioSec.setOrientation(LinearLayout.VERTICAL.value);
             const audioTarget = input("Assets/Audio/<clip>  (BROWSE, or search kind:audio)", 1);
             const audioTargetRow = row(audioSec);
             audioTargetRow.addView(audioTarget.view, audioTarget.lp);
@@ -3382,33 +3643,92 @@ Java.perform(function () {
             audioActionRow2.addView(action("EXPORT WAV", "audio.export"), params(0, dp(36), 1));
             audioActionRow2.addView(action("IMPORT WAV", "audio.import"), margins(params(0, dp(36), 1), 4, 0, 0, 0));
             audioActionRow2.addView(action("RESTORE", "audio.restore", C.muted), margins(params(dp(78), dp(36)), 4, 0, 0, 0));
-            body.addView(audioSec, margins(params(-1, -2), 0, 0, 0, 8));
+            sprite.addView(audioSec, params(-1, -2));
+            fontTargetRow.setVisibility(View.GONE.value);
+            audioTargetRow.setVisibility(View.GONE.value);
+            const textBox = LinearLayout.$new(context);
+            textBox.setOrientation(LinearLayout.VERTICAL.value);
+            sprite.addView(textBox, params(-1, -2));
+            const textView = label("", 11, C.text);
+            textView.setSingleLine(false);
+            textView.setTextIsSelectable(true);
+            textBox.addView(textView, params(-1, -2));
+            const textFile = input("text file: blank = auto-named on export", 1);
+            const textFileRow = row(textBox);
+            textFileRow.addView(textFile.view, textFile.lp);
+            const textActions = row(textBox);
+            textActions.addView(action("PREVIEW", "asset.text.preview"), params(0, dp(34), 1));
+            textActions.addView(action("EXPORT", "asset.text.export"), margins(params(0, dp(34), 1), 4, 0, 0, 0));
+            textActions.addView(action("IMPORT", "asset.text.import"), margins(params(0, dp(34), 1), 4, 0, 0, 0));
+            const showAssetKind = function (kind, editable) {
+                const seen = function (view, on) { view.setVisibility(on ? View.VISIBLE.value : View.GONE.value); };
+                seen(imageBox, kind === "image" || kind === "font");
+                seen(fontSec, kind === "font");
+                seen(audioSec, kind === "audio");
+                seen(textBox, kind === "text" || kind === "info");
+                seen(textFileRow, kind === "text");
+                seen(textActions.getChildAt(1), kind === "text");
+                seen(textActions.getChildAt(2), kind === "text" && editable);
+            };
+            const showAssetText = function (res) {
+                showAssetKind(res.ok ? res.kind : "info", !!res.editable);
+                setText(textView, res.ok ? String(res.text || "") : res.error);
+            };
+            let inspectSerial = 0;
+            const inspectAsset = function () {
+                const path = String(textValue(spritePath.view) || "").trim(), serial = ++inspectSerial;
+                if (path.indexOf("Game/") !== 0) {
+                    showAssetKind(path.indexOf("Fonts/") === 0 ? "font" : path.indexOf("Assets/Audio/") === 0 ? "audio" : "image", false);
+                    return;
+                }
+                rpc.exports.gxInspectPath(path, function (res) {
+                    Java.perform(function () { Java.scheduleOnMainThread(function () { if (serial === inspectSerial) showAssetText(res); }); });
+                });
+            };
+            const inspectHandler = Java.use("android.os.Handler").$new(Java.use("android.os.Looper").getMainLooper());
+            const inspectRunnable = Java.registerClass({
+                name: "com.corebound.AssetInspect" + Date.now(),
+                implements: [Java.use("java.lang.Runnable")],
+                methods: { run: function () { try { inspectAsset(); } catch (e) { console.log("[assets] inspect failed: " + e); } } }
+            }).$new();
+            spritePath.view.addTextChangedListener(Java.registerClass({
+                name: "com.corebound.AssetPathWatch" + Date.now(),
+                implements: [Java.use("android.text.TextWatcher")],
+                methods: {
+                    beforeTextChanged: function () {},
+                    onTextChanged: function () {},
+                    afterTextChanged: function () {
+                        const value = String(textValue(spritePath.view) || "");
+                        setEditableText(fontTarget.view, value);
+                        setEditableText(audioTarget.view, value);
+                        inspectHandler.removeCallbacks(inspectRunnable);
+                        inspectHandler.postDelayed(inspectRunnable, 300);
+                    }
+                }
+            }).$new());
+            showAssetKind("image", false);
             body = tabBodies.worldgen;
-            buildStage = stg("create world editor window pages");
-            const wgPages = {};
-            const wgContent = LinearLayout.$new(context);
-            wgContent.setOrientation(LinearLayout.VERTICAL.value);
-            ["room", "map", "plan", "world"].forEach(function (k) {
-                const page = LinearLayout.$new(context);
-                page.setOrientation(LinearLayout.VERTICAL.value);
-                wgPages[k] = page;
-                wgContent.addView(page, params(-1, -2));
-            });
             const wgTop = LinearLayout.$new(context);
             wgTop.setOrientation(LinearLayout.VERTICAL.value);
-            const wgResult = textArea("what the buttons report shows up here", 4);
+            body.addView(wgTop, margins(params(-1, -2), 0, 0, 0, 8));
             buildStage = stg("create worldgen controls");
-            const worldgen = section("ROOM EDITOR", "ASCII room editor (tiles + doors + markers)");
+            const worldgen = section("ROOM EDITOR", "Grid editor (tiles, markers, objects)");
             const wgPath = input("Scrapyard/0, Quarry/3, ...", 1);
             const wgPathRow = row(wgTop);
             wgPathRow.addView(wgPath.view, wgPath.lp);
             wgPathRow.addView(action("BROWSE", "picker.wgBrowse", C.muted), margins(params(dp(78), dp(38)), 0, 0, 4, 0));
             wgPathRow.addView(action("DUMP", "wg.dump"), params(dp(64), dp(38)));
-            const wgAscii = textArea("Tap DUMP to load a room's ascii grid here, or type/paste one directly.", 10);
-            worldgen.addView(wgAscii.view, wgAscii.lp);
-            const wgApplyRow = row(worldgen);
-            wgApplyRow.addView(action("APPLY EDIT", "wg.apply", C.accent), params(0, dp(36), 1));
-            wgApplyRow.addView(action("CLEAR", "wg.clear", C.muted), margins(params(dp(70), dp(36)), 4, 0, 0, 0));
+            function gridPreview(parent, open) {
+                const view = ImageView.$new(context);
+                box(view, C.field, 3, C.border);
+                view.setScaleType(ImageViewScaleType.FIT_CENTER.value);
+                padding(view, 4, 4, 4, 4);
+                parent.addView(view, margins(params(-1, dp(150)), 0, 0, 0, 4));
+                onTap(view, open);
+                return view;
+            }
+            worldgen.addView(label("tap the preview to edit the room", 9, C.muted), params(-1, -2));
+            const wgRoomPreview = gridPreview(worldgen, function () { openRoomEditor(textValue(wgPath.view) || "Scrapyard/0"); });
             const wgBoost = section("WORLD BOOST", "Boost the selected world to gilded");
             const wgGildedBoostRow = row(wgBoost);
             const wgGildedBoost = action("BOOST SELECTED WORLD TO GILDED", "wg.gildedBoost", C.accent);
@@ -3425,68 +3745,29 @@ Java.perform(function () {
             wgBoostButton.setTextColor(C.text);
             wgBoostButton.setChecked(false);
             wgBoost.addView(wgBoostButton, margins(params(-1, -2), 0, 6, 0, 2));
-            wgPages.room.addView(worldgen, margins(params(-1, -2), 0, 0, 0, 8));
-            wgPages.world.addView(wgBoost, margins(params(-1, -2), 0, 0, 0, 8));
+            body.addView(worldgen, margins(params(-1, -2), 0, 0, 0, 8));
             buildStage = stg("create worldgen viewer controls");
             const wgViewer = section("WORLD VIEWER", "Map of the rooms this run generated");
             const wgMapRow = row(wgViewer);
-            wgMapRow.addView(action("MAP", "wg.map"), params(0, dp(36), 1));
-            wgMapRow.addView(action("OVERVIEW", "wg.mapOverview"), margins(params(0, dp(36), 1), 4, 0, 0, 0));
-            wgMapRow.addView(action("TEXT SIZE", "wg.mapZoom", C.muted), margins(params(dp(84), dp(36)), 4, 0, 0, 0));
-            wgMapRow.addView(action("CLEAR", "wg.mapClear", C.muted), margins(params(dp(60), dp(36)), 4, 0, 0, 0));
-            const wgMap = textArea("Start a run, then tap MAP. Long-press the text to select/copy it.", 12);
-            const WG_MAP_SIZES = [4, 6, 8, 11];
-            let wgMapSizeIdx = 1;
-            try { ts(wgMap.view, WG_MAP_SIZES[wgMapSizeIdx], 3); } catch (e) {}
-            wgViewer.addView(wgMap.view, wgMap.lp);
-            buildStage = stg("create worldgen map filter/overlay toggles");
-            function miniSwitch(checked) {
-                const sw = Switch.$new(context);
-                sw.setChecked(!!checked);
-                return sw;
+            wgMapRow.addView(action("BUILD MAP", "wg.map"), params(0, dp(36), 1));
+            const wgAuto = action("", "ed.button", C.muted);
+            function paintAuto(on) {
+                setText(wgAuto, on ? "dump plan auto: on" : "dump plan auto: off");
+                box(wgAuto, on ? C.accentDark : C.section, 3, on ? C.accent : C.border);
+                wgAuto.setTextColor(on ? C.text : C.muted);
             }
-            function toggleGrid(parent, defs, defaultChecked) {
-                const map = {};
-                for (let i = 0; i < defs.length; i += 2) {
-                    const r = row(parent);
-                    for (let j = i; j < Math.min(i + 2, defs.length); j++) {
-                        const cell = LinearLayout.$new(context);
-                        cell.setOrientation(LinearLayout.HORIZONTAL.value);
-                        cell.setGravity(Gravity.CENTER_VERTICAL.value);
-                        const sw = miniSwitch(defaultChecked);
-                        map[defs[j].key] = sw;
-                        cell.addView(label(lc(defs[j].label), 11, C.text), params(0, -2, 1));
-                        cell.addView(sw, params(-2, -2));
-                        r.addView(cell, margins(params(0, -2, 1), j === i ? 0 : 10, 0, 0, 0));
-                    }
-                }
-                return map;
-            }
-            function readToggles(map) {
-                const out = {};
-                for (const k in map) out[k] = map[k].isChecked();
-                return out;
-            }
-            const WG_TILE_TOGGLES = [
-                { key: "filled", label: "Filled" }, { key: "empty", label: "Empty" }, { key: "subground", label: "Subgrnd" },
-                { key: "spawnblock", label: "Spawn-blk" }, { key: "aironly", label: "Air-only" }, { key: "bgspawnblock", label: "BG spawn" },
-                { key: "bgaironly", label: "BG air" }
-            ];
-            const WG_MARK_TOGGLES = [
-                { key: "door", label: "Door" }, { key: "platform", label: "Platform" }, { key: "hazard", label: "Hazard" },
-                { key: "water", label: "Water" }, { key: "barrier", label: "Barrier" }, { key: "gate", label: "Gate" }
-            ];
-            const WG_OVERLAY_TOGGLES = [
-                { key: "planWater", label: "Water" }, { key: "planGates", label: "Gates" }, { key: "planPlatforms", label: "Platforms" },
-                { key: "planDecorations", label: "Decor" }, { key: "planEnemies", label: "Enemies" }
-            ];
-            wgViewer.addView(label("tile / marker filters", 9, C.accent), margins(params(-1, -2), 0, 8, 0, 2));
-            const wgTileToggles = toggleGrid(wgViewer, WG_TILE_TOGGLES, true);
-            const wgMarkToggles = toggleGrid(wgViewer, WG_MARK_TOGGLES, true);
-            wgViewer.addView(label("plan overlay", 9, C.accent), margins(params(-1, -2), 0, 6, 0, 2));
-            const wgOverlayToggles = toggleGrid(wgViewer, WG_OVERLAY_TOGGLES, false);
-            function readMapLayers() { return Object.assign({}, readToggles(wgTileToggles), readToggles(wgMarkToggles), readToggles(wgOverlayToggles)); }
-            wgPages.map.addView(wgViewer, margins(params(-1, -2), 0, 0, 0, 8));
+            let autoOn = !!rpc.exports.getWorldAuto();
+            paintAuto(autoOn);
+            onTap(wgAuto, function () {
+                const res = rpc.exports.setWorldAuto(!autoOn);
+                if (res.ok) paintAuto(autoOn = res.on); else showResult("dump plan auto", res.error);
+            });
+            wgViewer.addView(wgAuto, margins(params(-1, dp(34)), 0, 0, 0, 4));
+            wgViewer.addView(label("tap the preview to view: fingers move and zoom", 9, C.muted), params(-1, -2));
+            const wgWorldFrame = Java.use("android.widget.FrameLayout").$new(context);
+            wgViewer.addView(wgWorldFrame, margins(params(-1, dp(150)), 0, 0, 0, 4));
+            const wgWorldPreview = gridPreview(wgWorldFrame, function () { openWorldViewer(); });
+            body.addView(wgViewer, margins(params(-1, -2), 0, 0, 0, 8));
             buildStage = stg("create worldgen plan details controls");
             const wgPlan = section("PLAN DETAILS", "Water, gates, decorations, planned enemies (from WorldPlan)");
             const wgPlanRow1 = row(wgPlan);
@@ -3497,7 +3778,7 @@ Java.perform(function () {
             wgPlanRow2.addView(action("DECORATIONS", "wg.planDeco"), params(0, dp(36), 1));
             wgPlanRow2.addView(action("ENEMIES", "wg.planEnemies"), margins(params(0, dp(36), 1), 4, 0, 0, 0));
             wgPlanRow2.addView(action("RAW", "wg.planRaw", C.muted), margins(params(0, dp(36), 1), 4, 0, 0, 0));
-            wgPages.plan.addView(wgPlan, margins(params(-1, -2), 0, 0, 0, 8));
+            body.addView(wgPlan, margins(params(-1, -2), 0, 0, 0, 8));
             buildStage = stg("create worldgen room properties controls");
             const wgProps = section("ROOM PROPERTIES", "Scalar fields on the RoomData asset itself");
             const wgPropsFieldRow = row(wgProps);
@@ -3508,7 +3789,7 @@ Java.perform(function () {
             wgPropsFieldRow.addView(wgPropsValue.view, margins(params(INPUT_W, dp(38)), 0, 0, 0, 0));
             const wgPropsAction = row(wgProps);
             wgPropsAction.addView(action("APPLY FIELD", "wg.propsApply"), params(0, dp(36), 1));
-            wgPages.room.addView(wgProps, margins(params(-1, -2), 0, 0, 0, 8));
+            body.addView(wgProps, margins(params(-1, -2), 0, 0, 0, 8));
             buildStage = stg("create worldgen door controls");
             const wgDoors = section("DOORS", "Entrance / exits (bottom, height, side)");
             const wgDoorWhichRow = row(wgDoors);
@@ -3528,13 +3809,8 @@ Java.perform(function () {
             wgDoorHsRow.addView(action("▲", "picker.wgDoorSide", C.muted), params(dp(26), dp(38)));
             const wgDoorAction = row(wgDoors);
             wgDoorAction.addView(action("SET DOOR", "wg.doorApply"), params(0, dp(36), 1));
-            wgPages.room.addView(wgDoors, margins(params(-1, -2), 0, 0, 0, 8));
-            buildStage = stg("create world editor launcher");
-            const wgLaunch = section("WORLD EDITOR", "Edit rooms, view the map and the plan, boost a world - all in one window");
-            const wgLaunchRow = row(wgLaunch);
-            wgLaunchRow.addView(action("OPEN EDITOR", "wg.open", C.accent), params(0, dp(38), 1));
-            wgLaunchRow.addView(action("OPEN MAP", "wg.openMap"), margins(params(0, dp(38), 1), 4, 0, 0, 0));
-            body.addView(wgLaunch, margins(params(-1, -2), 0, 0, 0, 8));
+            body.addView(wgDoors, margins(params(-1, -2), 0, 0, 0, 8));
+            body.addView(wgBoost, margins(params(-1, -2), 0, 0, 0, 8));
             body = tabBodies.main;
             buildStage = stg("create stat controls");
             const stat = section("PLAYER", "Stats");
@@ -4060,27 +4336,24 @@ Java.perform(function () {
             padding(output, 8, 8, 8, 8);
             box(output, C.field, 3, C.border);
             outputScroll.addView(output);
-            outputScroll.setOnTouchListener(Java.registerClass({
+            const terminalTouch = Java.registerClass({
                 name: "com.corebound.MenuTerminalTouch" + Date.now(),
                 implements: [Java.use("android.view.View$OnTouchListener")],
                 methods: {
                     onTouch: function (v, event) {
-                        const action = event.getAction();
-                        if (action === 0  || action === 2 ) {
-                            v.getParent().requestDisallowInterceptTouchEvent(true);
-                        } else {
-                            v.getParent().requestDisallowInterceptTouchEvent(false);
+                        if (event.getAction() === 0 && (outputScroll.canScrollVertically(1) || outputScroll.canScrollVertically(-1))) {
+                            outputScroll.getParent().requestDisallowInterceptTouchEvent(true);
                         }
-                        v.onTouchEvent(event);
-                        return true;
+                        return false;
                     }
                 }
-            }).$new());
+            }).$new();
+            outputScroll.setOnTouchListener(terminalTouch);
+            output.setOnTouchListener(terminalTouch);
             body.addView(outputScroll, margins(params(-1, dp(210)), 0, 0, 0, 7));
             TAB_DEFS.forEach(function (def) {
                 contentArea.addView(tabScrolls[def.key], params(-1, 0, 1));
             });
-            applyInitialFolds(TAB_DEFS.map(function (def) { return tabBodies[def.key]; }));
             panel.addView(contentArea, params(-1, 0, 1));
             function setActiveTab(tabName) {
                 TAB_DEFS.forEach(function (def) {
@@ -4103,7 +4376,6 @@ Java.perform(function () {
                 rendered = rendered === undefined ? String(value) : rendered;
                 setText(output, labelText + "\\n" + rendered);
                 setText(statusLabel, labelText + ": " + oneLine(value));
-                try { setEditableText(wgResult.view, labelText + "\\n" + rendered); } catch (e) {}
                 const terminalLines = ("[ui] " + labelText + ":\\n" + rendered).replace(/\\\\n/g, "\\n").split("\\n");
                 for (let i = 0; i < terminalLines.length; i++) console.log(terminalLines[i]);
                 try {
@@ -4216,13 +4488,22 @@ Java.perform(function () {
                                 const eTeam = teamValue(enemyTeam.view);
                                 const eSameTeam = enemyTargetsSameTeam.isChecked();
                                 let eCmd = "enemy " + eName + kv("rarity", eRarity) + kv("dupes", eDupes) + kv("hp", eHp) + kv("cdmg", eCdmg) + kv("scale", eScale) + kv("team", eTeam);
+                                const eKnock = numberValue(knockResist.view);
+                                const eBullet = numberValue(enemyBulletSpeed.view);
+                                const eSize = numberValue(enemySize.view);
+                                const eRange = numberValue(targetRange.view);
+                                const eBoosted = enemyBoosted.isChecked();
+                                const eExtra = String(textValue(enemyExtra.view) || "").split(" ").join("");
+                                eCmd += kv("knockres", eKnock) + kv("bspeed", eBullet) + kv("size", eSize) + kv("range", eRange) + kv("fields", eExtra);
+                                if (eBoosted) eCmd += " boosted";
                                 if (eBroken) eCmd += " broken";
                                 if (eSameTeam) eCmd += " sameteam";
                                 callLogged("enemy", eCmd, "enemy", function () {
                                     return rpc.exports.setEnemy({
                                         enemyName: eName || null, targetRarity: eRarity, duplicateCount: eDupes,
                                         health: eHp, contactDamage: eCdmg, damageScale: eScale,
-                                        forceBroken: eBroken, team: eTeam, targetsSameTeam: eSameTeam
+                                        forceBroken: eBroken, team: eTeam, targetsSameTeam: eSameTeam,
+                                        knockbackResistance: eKnock, bulletSpeed: eBullet, size: eSize, targetRange: eRange, boosted: eBoosted, extra: eExtra || null
                                     });
                                 });
                             } else if (tag === "enemy.clear") {
@@ -4297,65 +4578,20 @@ Java.perform(function () {
                             } else if (tag === "enemytext.add") {
                                 const eaP = textValue(etPath.view) || "";
                                 const eaK = textValue(etKind.view) || "";
-                                const eaR = numberValue(etRow.view);
+                                const eaR = numberValue(etAddRowIndex.view);
                                 const eaT = textValue(etAddType.view) || "";
                                 const eaN = textValue(etAddName.view) || "";
-                                const eaV = textValue(etValue.view) || "";
+                                const eaV = textValue(etAddValue.view) || "";
                                 const eaC = textValue(etAddColor.view) || "";
+                                if (eaR === null) { showResult("enemy text add", "fill ADD: row (0 = scrap ... 6 = magmatic)"); return; }
                                 callLogged("enemy text add", "enemytext add " + eaP + " " + eaK + " " + eaR + " " + eaT + " " + eaN + " | " + eaV + (eaC ? " | " + eaC : ""), null,
                                     function () { return rpc.exports.setEnemyText({ enemyPath: eaP || null, kind: eaK, action: "add", row: eaR, type: eaT, name: eaN, value: eaV, color: eaC || null }); });
-                            } else if (tag === "wg.open") {
-                                openWorldEditor("room");
-                            } else if (tag === "wg.openMap") {
-                                openWorldEditor("map");
-                            } else if (tag === "wg.close") {
-                                closeWorldEditor();
-                            } else if (tag.indexOf("wg.page.") === 0) {
-                                showWorldPage(tag.slice(8));
                             } else if (tag === "wg.dump") {
-                                call("worldgen dump", function () {
-                                    const result = rpc.exports.dumpRoomAscii(textValue(wgPath.view) || null);
-                                    if (result && result.ok) setEditableText(wgAscii.view, buildAsciiEditText(result));
-                                    return result;
-                                });
-                            } else if (tag === "wg.apply") {
-                                const waPath = textValue(wgPath.view) || "";
-                                const waAscii = textValue(wgAscii.view) || "";
-                                let waResult;
-                                try { waResult = rpc.exports.applyRoomAscii(waPath || null, waAscii); }
-                                catch (e) { showResult("worldgen apply FAILED", String(e)); waResult = undefined; }
-                                if (waResult !== undefined) showResult("worldgen apply", waResult);
-                                try {
-                                    if (looksOk(waResult) && typeof globalThis.__coreboundBridgeEvent === "function") {
-                                        globalThis.__coreboundBridgeEvent("uiApplied", {
-                                            key: "wg.ascii|" + waPath.toLowerCase(),
-                                            rawMultiline: { prefix: "wg apply " + waPath + " ", text: waAscii }
-                                        });
-                                    }
-                                } catch (e) {}
+                                dumpRoom(textValue(wgPath.view) || "Scrapyard/0");
                             } else if (tag === "wg.gildedBoost") {
                                 call("boost to gilded", function () { return rpc.exports.boostWorldToGilded(null, {}); });
-                            } else if (tag === "wg.clear") {
-                                setEditableText(wgAscii.view, "");
-                            } else if (tag === "wg.map" || tag === "wg.mapOverview") {
-                                call("world map", function () {
-                                    const result = rpc.exports.getWorldMap(tag === "wg.mapOverview" ? "overview" : "detail", 0, readMapLayers());
-                                    if (result && result.ok && result.ascii) {
-                                        setEditableText(wgMap.view, result.ascii);
-                                        const mapLines = String(result.ascii).split("\\n");
-                                        for (let i = 0; i < mapLines.length; i++) console.log(mapLines[i]);
-                                        const summary = {};
-                                        for (const k in result) { if (k !== "ascii") summary[k] = result[k]; }
-                                        return summary;
-                                    }
-                                    return result;
-                                });
-                            } else if (tag === "wg.mapZoom") {
-                                wgMapSizeIdx = (wgMapSizeIdx + 1) % WG_MAP_SIZES.length;
-                                ts(wgMap.view, WG_MAP_SIZES[wgMapSizeIdx], 3);
-                                showResult("map text size", WG_MAP_SIZES[wgMapSizeIdx] + " sp");
-                            } else if (tag === "wg.mapClear") {
-                                setEditableText(wgMap.view, "");
+                            } else if (tag === "wg.map") {
+                                buildWorldGrid(null);
                             } else if (tag === "wg.planSummary") {
                                 call("plan summary", function () { return rpc.exports.getWorldPlanDetail("summary"); });
                             } else if (tag === "wg.planWater") {
@@ -4572,7 +4808,7 @@ Java.perform(function () {
                                 const bRng = numberValue(bulletRange.view);
                                 const bAng = numberValue(bulletAngle.view);
                                 const bGrav = numberValue(bulletGravity.view);
-                                const bLife = numberValue(bulletLife.view);
+                                const bLife = textValue(bulletLife.view) || null;
                                 const bDrone = numberValue(bulletDroneSec.view);
                                 callAsyncLogged("bullet spawn", "sandbox bullet " + bName + kv("time", bLife) + kv("drone", bDrone) + (bTeam !== null ? " team=" + bTeam : "") + kv("damage", bDmg) + kv("speed", bSpd) + kv("range", bRng) + " gravity=" + (bGrav === null ? 0 : bGrav) + " collide=" + (bulletCollide ? "on" : "off") + " orbit=" + (bulletOrbit ? "on" : "off") + " ai=" + (bulletAi ? "on" : "off") + " aim=" + (bulletFollow ? "on" : "off") + kv("angle", bAng) + (bOff ? " offset=" + bOff : ""), null, function () {
                                     return rpc.exports.spawnBullet({ name: bName || null, team: bTeam, damage: bDmg, speed: bSpd, range: bRng, gravity: bGrav === null ? 0 : bGrav, collision: bulletCollide, orbits: bulletOrbit, ai: bulletAi, follow: bulletFollow, angle: bAng, offset: bOff || null, life: bLife, droneSec: bDrone });
@@ -4601,6 +4837,12 @@ Java.perform(function () {
                                 callAsyncLogged("archetypes", "npc archetypes", null, function () { return rpc.exports.npcArchetypes((textValue(npcName.view) || "").split("/").pop() || null); });
                             } else if (tag === "sandbox.killall") {
                                 callLogged("kill all tracked", "sandbox killall", null, function () { return rpc.exports.killAllTracked(); });
+                            } else if (tag === "sandbox.flyspeed") {
+                                const speed = parseFloat(textValue(flySpeedInput.view));
+                                loadUiStore().sandbox.flySpeed = speed > 0 ? speed : 0;
+                                saveUiFoldState();
+                                const set = rpc.exports.setSandboxMode(loadUiStore().sandbox);
+                                showResult("fly speed", set.ok ? (speed > 0 ? String(speed) : "hull's own") : set.error);
                             } else if (tag === "sandbox.killone") {
                                 const koName = textValue(sandboxName.view) || "";
                                 callLogged("kill one", "sandbox killone" + (koName ? " " + koName : ""), null, function () { return rpc.exports.killSingleTracked(koName || null); });
@@ -4846,13 +5088,23 @@ Java.perform(function () {
                             } else if (tag === "picker.itemStatGroup") {
                                 showPicker(itemStatGroup.view, ITEM_STAT_GROUP_ENTRIES);
                             } else if (tag === "picker.itemStatField") {
-                                const group = (textValue(itemStatGroup.view) || "").trim();
-                                if (group === "techModule") {
-                                    const fields = (lastItemStatResult && lastItemStatResult.techModule && lastItemStatResult.techModule.fields)
-                                        ? Object.keys(lastItemStatResult.techModule.fields) : [];
-                                    showPicker(itemStatField.view, pickerRowsFromValues(fields));
+                                const group = (textValue(itemStatGroup.view) || "").trim(), target = textValue(itemStatName.view) || null;
+                                const fill = function (key) {
+                                    const stats = rpc.exports.getItemStats(target);
+                                    if (stats.error) { showResult("current value", stats.error); setEditableText(itemStatValue.view, ""); return; }
+                                    const values = group === "module" ? (stats.module && stats.module.fields)
+                                        : group === "item" ? Object.assign({ itemName: stats.itemName, description: stats.description }, stats.item) : stats[group];
+                                    setEditableText(itemStatValue.view, fieldValueText(values && values[key]));
+                                };
+                                if (group === "module") {
+                                    const stats = rpc.exports.getItemStats(target);
+                                    const problem = stats && (stats.error || stats.moduleError);
+                                    if (problem) { showResult("module fields", problem); return; }
+                                    lastItemStatResult = stats;
+                                    const fields = (stats && stats.module) ? Object.keys(stats.module.fields) : [];
+                                    showPicker(itemStatField.view, pickerRowsFromValues(fields), fill);
                                 } else {
-                                    showPicker(itemStatField.view, pickerRowsFromValues(ITEM_STAT_GROUP_FIELDS[group] || []));
+                                    showPicker(itemStatField.view, pickerRowsFromValues(ITEM_STAT_GROUP_FIELDS[group] || []), fill);
                                 }
                             } else if (tag === "audio.browse") {
                                 showSpriteCatalogBrowser(audioTargetRow.getChildAt(1), function (resolvesTo) {
@@ -4947,7 +5199,20 @@ Java.perform(function () {
                                     setEditableText(enemyCfgPath.view, resolvesTo);
                                 });
                             } else if (tag === "picker.enemyCfgField") {
-                                showPicker(enemyCfgField.view, ENEMY_SPAWN_FIELD_ENTRIES);
+                                const cfgTarget = textValue(enemyCfgPath.view) || null, live = rpc.exports.getEnemyPrefabFields(cfgTarget);
+                                showPicker(enemyCfgField.view, ENEMY_SPAWN_FIELD_ENTRIES.concat(pickerRowsFromValues(live && live.fields)), function (key) {
+                                    const cfg = rpc.exports.getEnemySpawnConfig(cfgTarget);
+                                    if (cfg.error) showResult("current value", cfg.error);
+                                    const values = key.indexOf(".") >= 0 ? cfg.prefab : cfg;
+                                    setEditableText(enemyCfgValue.view, fieldValueText(values && values[key]));
+                                });
+                            } else if (tag === "picker.enemyExtra") {
+                                const found = rpc.exports.getEnemyPrefabFields(textValue(enemyName.view) || null);
+                                if (found && found.error) { showResult("enemy fields", found.error); return; }
+                                showPicker(null, pickerRowsFromValues(found && found.fields), function (key) {
+                                    const have = String(textValue(enemyExtra.view) || "");
+                                    setEditableText(enemyExtra.view, (have ? have + ", " : "") + key + "=" + fieldValueText(found.values[key]));
+                                });
                             } else if (tag === "picker.enemyTextBrowse") {
                                 showEnemyPathBrowser(etPathRow.getChildAt(1), function (resolvesTo) {
                                     setEditableText(etPath.view, resolvesTo);
@@ -4979,6 +5244,30 @@ Java.perform(function () {
                             } else if (tag === "floats.clear") {
                                 clearFloats();
                                 showResult("floats", "all floating buttons removed");
+                            } else if (tag.indexOf("asset.text.") === 0) {
+                                const assetPath = String(textValue(spritePath.view) || "").trim(), verb = tag.slice(11);
+                                const typed = String(textValue(textFile.view) || "").trim();
+                                const file = typed || "${CB_EXPORT_DIR}/" + assetPath.split("/").pop().replace(/[^A-Za-z0-9_-]/g, "_") + ".txt";
+                                const later = function (fn) { return function (res) { Java.perform(function () { Java.scheduleOnMainThread(function () { try { fn(res); } catch (e) { showResult("text " + verb + " FAILED", String(e)); } }); }); }; };
+                                if (verb === "preview") rpc.exports.gxInspectPath(assetPath, later(showAssetText));
+                                else if (verb === "export") rpc.exports.gxInspectPath(assetPath, later(function (res) {
+                                    if (!res.ok) throw new Error(res.error);
+                                    writeTextFile(JFile.$new(file), String(res.text));
+                                    showResult("text export", "saved to " + file);
+                                }));
+                                else {
+                                    if (!typed) { showResult("text import", "type the path of a .txt file first"); return; }
+                                    const reader = Java.use("java.io.BufferedReader").$new(Java.use("java.io.InputStreamReader").$new(FileInputStream.$new(JFile.$new(typed)), JString.$new("UTF-8")));
+                                    const lines = [];
+                                    let line;
+                                    while ((line = reader.readLine()) !== null) lines.push(line.toString());
+                                    reader.close();
+                                    rpc.exports.gxWritePath(assetPath, lines.join(String.fromCharCode(10)), later(function (res) {
+                                        if (!res.ok) throw new Error(res.error);
+                                        showResult("text import", "done");
+                                        rpc.exports.gxInspectPath(assetPath, later(showAssetText));
+                                    }));
+                                }
                             } else if (tag.indexOf("asset.mode.") === 0) {
                                 setAssetMode(tag.slice(11));
                             } else if (tag === "sprite.autofill") {
@@ -5149,6 +5438,10 @@ Java.perform(function () {
                 }
             }).$new();
             itemApply.setOnClickListener(actionListener);
+            permBar.getChildAt(1).setOnClickListener(actionListener);
+            for (let ti = 0; ti < 3; ti++) textActions.getChildAt(ti).setOnClickListener(actionListener);
+            uiScaleRow.getChildAt(1).setOnClickListener(actionListener);
+            uiScaleRow.getChildAt(2).setOnClickListener(actionListener);
             itemAction.getChildAt(1).setOnClickListener(actionListener);
             itemAction.getChildAt(3).setOnClickListener(actionListener);
             itemTools.getChildAt(0).setOnClickListener(actionListener);
@@ -5163,6 +5456,7 @@ Java.perform(function () {
             enemyTools.getChildAt(0).setOnClickListener(actionListener);
             enemyNameRow.getChildAt(1).setOnClickListener(actionListener);
             enemyRow.getChildAt(1).setOnClickListener(actionListener);
+            enemyExtraRow.getChildAt(1).setOnClickListener(actionListener);
             lootPathRow.getChildAt(1).setOnClickListener(actionListener);
             lootTierRow.getChildAt(1).setOnClickListener(actionListener);
             lootTierRow.getChildAt(2).setOnClickListener(actionListener);
@@ -5181,17 +5475,10 @@ Java.perform(function () {
             etEditRow.getChildAt(2).setOnClickListener(actionListener);
             etAddRow.getChildAt(1).setOnClickListener(actionListener);
             etAddRow2.getChildAt(1).setOnClickListener(actionListener);
-            wgLaunchRow.getChildAt(0).setOnClickListener(actionListener);
-            wgLaunchRow.getChildAt(1).setOnClickListener(actionListener);
             wgPathRow.getChildAt(1).setOnClickListener(actionListener);
             wgPathRow.getChildAt(2).setOnClickListener(actionListener);
-            wgApplyRow.getChildAt(0).setOnClickListener(actionListener);
-            wgApplyRow.getChildAt(1).setOnClickListener(actionListener);
             wgGildedBoost.setOnClickListener(actionListener);
             wgMapRow.getChildAt(0).setOnClickListener(actionListener);
-            wgMapRow.getChildAt(1).setOnClickListener(actionListener);
-            wgMapRow.getChildAt(2).setOnClickListener(actionListener);
-            wgMapRow.getChildAt(3).setOnClickListener(actionListener);
             wgPlanRow1.getChildAt(0).setOnClickListener(actionListener);
             wgPlanRow1.getChildAt(1).setOnClickListener(actionListener);
             wgPlanRow1.getChildAt(2).setOnClickListener(actionListener);
@@ -5205,6 +5492,7 @@ Java.perform(function () {
             wgDoorAction.getChildAt(0).setOnClickListener(actionListener);
             sandboxNameRow.getChildAt(1).setOnClickListener(actionListener);
             sandboxNameRow.getChildAt(2).setOnClickListener(actionListener);
+            flySpeedRow.getChildAt(1).setOnClickListener(actionListener);
             sandboxKillRow.getChildAt(0).setOnClickListener(actionListener);
             sandboxKillRow.getChildAt(1).setOnClickListener(actionListener);
             sandboxStatsRow.getChildAt(1).setOnClickListener(actionListener);
@@ -5317,6 +5605,103 @@ Java.perform(function () {
                 tabButtons[def.key].setOnClickListener(actionListener);
             });
             setActiveTab("main");
+            buildStage = stg("tidy main tab");
+            const childAt = function (group, i) { return Java.cast(group, ViewGroup).getChildAt(i); };
+            const takeChildren = function (from) {
+                const page = LinearLayout.$new(context);
+                page.setOrientation(LinearLayout.VERTICAL.value);
+                while (from.getChildCount() > 1) {
+                    const child = from.getChildAt(1);
+                    from.removeViewAt(1);
+                    page.addView(child);
+                }
+                return page;
+            };
+            const paintMode = function (button, on) {
+                box(button, C.accentDark, 3, on ? C.accent : C.muted);
+                button.setTextColor(on ? C.accent : C.muted);
+            };
+            const modeSection = function (target, id, names, pages, shared) {
+                if (shared) target.addView(shared);
+                const bar = row(target), buttons = [];
+                const show = function (index) {
+                    pages.forEach(function (p, i) { p.setVisibility(i === index ? View.VISIBLE.value : View.GONE.value); });
+                    buttons.forEach(function (b, i) { paintMode(b, i === index); });
+                };
+                names.forEach(function (name, i) {
+                    const b = action(name, "menu.mode." + id + "." + i, C.muted);
+                    onTap(b, function () { show(i); });
+                    buttons.push(b);
+                    bar.addView(b, margins(params(0, dp(30), 1), i === 0 ? 0 : 3, 0, 0, 0));
+                });
+                pages.forEach(function (p) { target.addView(p, params(-1, -2)); });
+                show(0);
+            };
+            const mirror = function (source, copies) {
+                source.addTextChangedListener(Java.registerClass({
+                    name: "com.corebound.Mirror" + Date.now() + Math.floor(Math.random() * 100000),
+                    implements: [Java.use("android.text.TextWatcher")],
+                    methods: {
+                        beforeTextChanged: function () {},
+                        onTextChanged: function () {},
+                        afterTextChanged: function () {
+                            const value = String(textValue(source) || "");
+                            copies.forEach(function (c) { setEditableText(c, value); });
+                        }
+                    }
+                }).$new());
+            };
+            const dropPathRow = function (page, pathRow, loadCaptionRow) {
+                if (loadCaptionRow) {
+                    const load = childAt(pathRow, 2);
+                    pathRow.removeViewAt(2);
+                    const holder = LinearLayout.$new(context);
+                    holder.addView(load, margins(params(0, dp(34), 1), 0, 0, 0, 0));
+                    page.addView(holder, 0, margins(params(-1, -2), 0, 0, 0, 6));
+                }
+                pathRow.setVisibility(View.GONE.value);
+            };
+
+            const itemDrop = takeChildren(item), itemEdit = takeChildren(itemStat);
+            itemDrop.removeView(itemRow);
+            itemRow.removeView(itemAmount.view);
+            const itemNumbers = LinearLayout.$new(context);
+            const rarityPick = childAt(itemAction, 1);
+            itemAction.removeViewAt(1);
+            itemAction.removeViewAt(0);
+            itemNumbers.addView(itemAmount.view, margins(params(0, dp(36), 1), 0, 0, 4, 0));
+            itemNumbers.addView(itemRarity.view, params(0, dp(36), 1));
+            itemNumbers.addView(rarityPick, margins(params(dp(26), dp(36)), 0, 0, 0, 0));
+            itemDrop.addView(itemNumbers, 0, margins(params(-1, -2), 0, 0, 0, 6));
+            itemApply.setLayoutParams(params(0, dp(36), 1));
+            dropPathRow(itemEdit, itemStatNameRow, true);
+            modeSection(item, "item", ["DROP", "EDIT STATS"], [itemDrop, itemEdit], itemRow);
+            mirror(itemName.view, [itemStatName.view]);
+            tabBodies.main.removeView(itemStat);
+
+            const enemySpawn = takeChildren(enemy), enemyLoot = takeChildren(loot), enemyConfig = takeChildren(enemyCfg), enemyLines = takeChildren(enemyText);
+            enemySpawn.removeView(enemyNameRow);
+            dropPathRow(enemyLoot, lootPathRow, false);
+            dropPathRow(enemyConfig, enemyCfgPathRow, true);
+            dropPathRow(enemyLines, etPathRow, true);
+            modeSection(enemy, "enemy", ["SPAWN", "LOOT", "CONFIG", "TEXTS"], [enemySpawn, enemyLoot, enemyConfig, enemyLines], enemyNameRow);
+            mirror(enemyName.view, [lootPath.view, enemyCfgPath.view, etPath.view]);
+            [loot, enemyCfg, enemyText].forEach(function (s) { tabBodies.main.removeView(s); });
+
+            const playerBasic = takeChildren(stat), playerAdvanced = takeChildren(statAdv);
+            modeSection(stat, "player", ["BASIC", "ADVANCED"], [playerBasic, playerAdvanced], null);
+            tabBodies.main.removeView(statAdv);
+            applyInitialFolds(TAB_DEFS.map(function (def) { return tabBodies[def.key]; }));
+
+            const sandboxSpawnPage = LinearLayout.$new(context);
+            sandboxSpawnPage.setOrientation(LinearLayout.VERTICAL.value);
+            sandbox.removeView(sandboxEnabled);
+            while (tabBodies.sandbox.getChildCount() > 0) {
+                const child = tabBodies.sandbox.getChildAt(0);
+                tabBodies.sandbox.removeViewAt(0);
+                sandboxSpawnPage.addView(child);
+            }
+            modeSection(tabBodies.sandbox, "sandbox", ["SPAWN", "MODE"], [sandboxSpawnPage, sbModePage], sandboxEnabled);
             buildStage = stg("register toggle listeners");
             wireToggle(verbose, "verbose", function (checked) {
                 try {
@@ -5332,13 +5717,21 @@ Java.perform(function () {
                     showResult("sandbox FAILED", String(e));
                 }
             });
-            wireToggle(sandboxAutoKill, "sandboxAutoKill", function (checked) {
+            function sendSandboxMode() {
                 try {
-                    callLogged("sandbox autokill", "sandbox autokill " + (checked ? "on" : "off"), "sandbox.autokill", function () { return rpc.exports.setAutoKillNatural(checked); });
-                } catch (e) {
-                    showResult("sandbox autokill FAILED", String(e));
-                }
+                    const res = rpc.exports.setSandboxMode(loadUiStore().sandbox);
+                    if (!res.ok) showResult("sandbox mode FAILED", res.error);
+                } catch (e) { showResult("sandbox mode FAILED", String(e)); }
+            }
+            sbModeSwitches.forEach(function (s) {
+                wireToggle(s.view, "sandbox." + s.key, function (checked) {
+                    loadUiStore().sandbox[s.key] = checked;
+                    saveUiFoldState();
+                    sendSandboxMode();
+                    if (s.key === "noclip" && checked) sbModeSwitches.forEach(function (other) { if (other.key === "fly") other.view.setChecked(true); });
+                });
             });
+            sendSandboxMode();
             wireToggle(sandboxTargetsSameTeam, "sandboxTargetsSameTeam", function (checked) {
                 try {
                     callAsyncLogged("target same team", "team same " + (checked ? "on" : "off"), null, function () { return rpc.exports.setTrackedSameTeam(checked); });
@@ -5474,81 +5867,1174 @@ Java.perform(function () {
                     showResult("free crate speedups FAILED", String(e));
                 }
             });
-        let wgWindow = null;
-        let wgWindowFrame = null;
-        let wgWindowTab = "room";
-        const wgTabButtons = {};
-        const WG_PAGE_DEFS = [["room", "ROOM"], ["map", "MAP"], ["plan", "PLAN"], ["world", "WORLD"]];
         function detachView(v) {
             try { const par = v.getParent(); if (par) Java.cast(par, ViewGroup).removeView(v); } catch (e) {}
         }
-        function showWorldPage(key) {
-            wgWindowTab = key;
-            for (const k in wgPages) wgPages[k].setVisibility(k === key ? View.VISIBLE.value : View.GONE.value);
-            for (const k in wgTabButtons) {
-                const on = k === key;
-                box(wgTabButtons[k], on ? C.accentDark : C.section, 3, on ? C.accent : C.border);
-            }
-        }
-        function buildWorldWindow() {
-            const frame = LinearLayout.$new(context);
-            frame.setOrientation(LinearLayout.VERTICAL.value);
-            box(frame, C.panel, 3, C.border);
-            padding(frame, 4, 4, 4, 4);
-            const head = LinearLayout.$new(context);
-            head.setOrientation(LinearLayout.HORIZONTAL.value);
-            head.setGravity(Gravity.CENTER_VERTICAL.value);
-            const title = label("World editor", 12, C.text);
-            padding(title, 6, 0, 6, 0);
-            head.addView(title, params(0, -2, 1));
-            const closeBtn = action("X", "wg.close", C.muted);
-            closeBtn.setOnClickListener(actionListener);
-            head.addView(closeBtn, params(dp(44), dp(32)));
-            frame.addView(head, margins(params(-1, -2), 0, 0, 0, 3));
-            frame.addView(wgTop, margins(params(-1, -2), 0, 0, 0, 3));
-            const tabs = LinearLayout.$new(context);
-            tabs.setOrientation(LinearLayout.HORIZONTAL.value);
-            WG_PAGE_DEFS.forEach(function (def) {
-                const b = action(def[1], "wg.page." + def[0], C.muted);
-                b.setOnClickListener(actionListener);
-                wgTabButtons[def[0]] = b;
-                tabs.addView(b, margins(params(0, dp(34), 1), 0, 0, 3, 0));
-            });
-            frame.addView(tabs, margins(params(-1, -2), 0, 0, 0, 4));
+        function editorShell() {
+            const shell = { buttons: [] };
+            const dm = dmInfo(context.getResources().getDisplayMetrics());
+            shell.width = Math.floor(dm.w * 0.98); shell.height = Math.floor(dm.h * 0.95);
+            const root = LinearLayout.$new(context);
+            root.setOrientation(LinearLayout.HORIZONTAL.value);
+            box(root, C.panel, 3, C.border);
+            padding(root, 4, 4, 4, 4);
+            const left = LinearLayout.$new(context), column = LinearLayout.$new(context);
+            left.setOrientation(LinearLayout.VERTICAL.value);
+            column.setOrientation(LinearLayout.VERTICAL.value);
             const scroll = ScrollView.$new(context);
             scroll.setVerticalScrollBarEnabled(true);
-            scroll.addView(wgContent);
-            frame.addView(scroll, params(-1, 0, 1));
-            frame.addView(wgResult.view, margins(params(-1, dp(96)), 0, 4, 0, 0));
-            return frame;
-        }
-        function openWorldEditor(page) {
-            try {
-                if (wgWindow && wgWindow.isShowing()) { showWorldPage(page); return; }
-                if (!wgWindowFrame) wgWindowFrame = buildWorldWindow();
-                detachView(wgWindowFrame);
-                showWorldPage(page);
-                const dm = dmInfo(context.getResources().getDisplayMetrics());
-                const pw = Math.floor(Math.min(dm.w * 0.94, dp(560)));
-                const ph = Math.floor(dm.h * 0.9);
-                const popup = Java.use("android.widget.PopupWindow").$new(wgWindowFrame, pw, ph, true);
+            scroll.addView(column);
+            root.addView(left, params(0, -1, 1));
+            root.addView(scroll, margins(params(Math.floor(shell.width * 0.26), -1), 4, 0, 0, 0));
+            const head = row(left);
+            const status = label("", 10, C.muted);
+            head.addView(status, params(0, -2, 1));
+            shell.root = root; shell.left = left; shell.column = column; shell.status = status;
+            shell.button = function (bar, caption, fn, width) {
+                const b = action(caption, "ed.button", C.muted);
+                onTap(b, function () { fn(b); });
+                bar.addView(b, margins(width ? params(dp(width), dp(34)) : params(0, dp(34), 1), 2, 2, 2, 2));
+                return b;
+            };
+            shell.group = function (title, per) {
+                const card = LinearLayout.$new(context);
+                card.setOrientation(LinearLayout.VERTICAL.value);
+                box(card, C.section, 3, C.border);
+                padding(card, 3, 3, 3, 3);
+                card.addView(label(title, 9, C.accent), params(-1, -2));
+                column.addView(card, margins(params(-1, -2), 0, 0, 0, 6));
+                let bar = null, n = 0;
+                const add = function (caption, fn) {
+                    if (n++ % (per || 2) === 0) bar = row(card);
+                    return shell.button(bar, caption, fn);
+                };
+                add.card = card;
+                return add;
+            };
+            shell.select = function (list, chosen) {
+                list.forEach(function (b) { box(b, b === chosen ? C.accentDark : C.section, 3, b === chosen ? C.accent : C.border); });
+            };
+            shell.viewControls = function (grid, viewOnly) {
+                if (viewOnly) grid.setLocked(false);
+                else shell.button(head, "GRID LOCKED", function (b) {
+                    grid.setLocked(!grid.isLocked());
+                    setText(b, grid.isLocked() ? "GRID LOCKED" : "MOVING");
+                    b.setTextColor(grid.isLocked() ? C.muted : C.hot);
+                }, 110);
+                shell.button(head, "-", function () { grid.zoomBy(0.8); }, 34);
+                shell.button(head, "+", function () { grid.zoomBy(1.25); }, 34);
+                shell.button(head, "FIT", function () { grid.fit(); }, 44);
+                shell.button(head, "X", function () { shell.popup.dismiss(); }, 34);
+                left.addView(grid.view, margins(params(-1, 0, 1), 0, 3, 0, 0));
+            };
+            shell.show = function () {
+                detachView(root);
+                const popup = Java.use("android.widget.PopupWindow").$new(root, shell.width, shell.height, true);
                 popup.setOutsideTouchable(false);
-                popup.setFocusable(true);
                 try { popup.setInputMethodMode(1); popup.setSoftInputMode(16); } catch (e) {}
-                try { popup.setElevation(dp(8)); } catch (e) {}
-                wgWindow = popup;
+                shell.popup = popup;
                 globalThis.__coreboundWgWindow = popup;
                 popup.showAtLocation(panel.getRootView(), 17, 0, 0);
+            };
+            return shell;
+        }
+        function makeGridCanvas(spec) {
+            const Bitmap = Java.use("android.graphics.Bitmap"), BitmapConfig = Java.use("android.graphics.Bitmap$Config");
+            const Canvas = Java.use("android.graphics.Canvas"), Paint = Java.use("android.graphics.Paint");
+            const Matrix = Java.use("android.graphics.Matrix");
+            const paint = Paint.$new(), matrix = Matrix.$new();
+            const view = ImageView.$new(context);
+            box(view, C.field, 3, C.border);
+            view.setScaleType(ImageViewScaleType.MATRIX.value);
+            let canvas = null, W = 0, H = 0, S = 16, shown = [], zoom = 1, tx = 0, ty = 0, locked = true;
+            let drawing = false, last = null, grab = null;
+            const api = { view: view };
+            api.rect = function (x, y, w, h, color) {
+                paint.setColor(color);
+                canvas.drawRect.overload("float", "float", "float", "float", "android.graphics.Paint").call(canvas, x, y, x + w, y + h, paint);
+            };
+            api.redraw = function () {
+                for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+                    const sig = spec.sig(x, y);
+                    if (shown[y * W + x] === sig) continue;
+                    shown[y * W + x] = sig;
+                    spec.paintCell(api, x, y, x * S, y * S, S);
+                }
+                view.invalidate();
+            };
+            function place() {
+                matrix.reset();
+                matrix.postScale(zoom, zoom);
+                matrix.postTranslate(tx, ty);
+                view.setImageMatrix(matrix);
+                if (api.onPlace) api.onPlace();
+                view.invalidate();
+            }
+            api.fit = function () {
+                const vw = view.getWidth() || dp(320), vh = view.getHeight() || dp(400);
+                zoom = Math.min(vw / (W * S), vh / (H * S));
+                tx = (vw - W * S * zoom) / 2;
+                ty = (vh - H * S * zoom) / 2;
+                place();
+            };
+            api.zoomBy = function (f, cx, cy) {
+                if (cx === undefined) { cx = view.getWidth() / 2; cy = view.getHeight() / 2; }
+                const z = Math.max(0.1, Math.min(12, zoom * f));
+                tx = cx - (cx - tx) * z / zoom;
+                ty = cy - (cy - ty) * z / zoom;
+                zoom = z;
+                place();
+            };
+            api.setSize = function (w, h, scale) {
+                W = w; H = h;
+                S = scale || Math.max(4, Math.min(16, Math.floor(2048 / Math.max(w, h))));
+                const bmp = Bitmap.createBitmap.overload("int", "int", "android.graphics.Bitmap$Config").call(Bitmap, W * S, H * S, BitmapConfig.ARGB_8888.value);
+                canvas = Canvas.$new(bmp);
+                view.setImageBitmap(bmp);
+                try { view.getDrawable().setFilterBitmap(false); } catch (e) {}
+                shown = [];
+                api.canvas = canvas; api.scale = S;
+                if (spec.sig) api.redraw();
+                place();
+            };
+            api.toView = function (col, row) { return [view.getPaddingLeft() + tx + (col + 0.5) * S * zoom, view.getPaddingTop() + ty + (row + 0.5) * S * zoom]; };
+            api.setLocked = function (v) { locked = v; grab = null; };
+            api.isLocked = function () { return locked; };
+            function cellAt(ev) {
+                const x = (ev.getX(0) - tx) / (zoom * S), y = (ev.getY(0) - ty) / (zoom * S);
+                return spec.free ? [x, y] : [Math.floor(x), Math.floor(y)];
+            }
+            function key(c) { return spec.key ? spec.key(c) : c[0] + "," + c[1]; }
+            function inside(c) { return c[0] >= 0 && c[1] >= 0 && c[0] < W && c[1] < H; }
+            function gesture(ev) {
+                const n = ev.getPointerCount();
+                const x0 = ev.getX(0), y0 = ev.getY(0);
+                if (n < 2) return { n: 1, x: x0, y: y0, d: 0 };
+                const x1 = ev.getX(1), y1 = ev.getY(1);
+                return { n: 2, x: (x0 + x1) / 2, y: (y0 + y1) / 2, d: Math.hypot(x1 - x0, y1 - y0) };
+            }
+            onDrag(view, function (v, ev) {
+                const a = ev.getActionMasked();
+                if (!locked) {
+                    if (a === 2 && grab) {
+                        const g = gesture(ev);
+                        if (g.n === grab.n) {
+                            tx += g.x - grab.x; ty += g.y - grab.y;
+                            if (g.n === 2 && grab.d > 0) api.zoomBy(g.d / grab.d, g.x, g.y); else place();
+                        }
+                        grab = g;
+                    } else grab = (a === 0 || a === 5) ? gesture(ev) : null;
+                    return;
+                }
+                const c = cellAt(ev);
+                if (a === 0) {
+                    drawing = inside(c);
+                    if (drawing) { last = c; spec.stroke("down", c, c); }
+                } else if (drawing && a === 2) {
+                    if (inside(c) && key(c) !== key(last)) { spec.stroke("move", c, last); last = c; }
+                } else if (drawing && (a === 1 || a === 3 || a === 6)) {
+                    if (a === 6 && ev.getActionIndex() !== 0) return;
+                    drawing = false;
+                    spec.stroke("up", last, last);
+                }
+            });
+            return api;
+        }
+        const RM_TILES = [["empty", "#FF101010"], ["filled", "#FFB8B8B8"], ["subground", "#FF5E5E5E"], ["spawn-block", "#FF6F7D3C"],
+            ["air-only", "#FF2F5D7C"], ["bg spawn", "#FF6E3F6B"], ["bg air", "#FF23394A"]];
+        const RM_MARKS = [["door", 1, "#FFFFD23F"], ["platform", 2, "#FF7CFC6A"], ["breakable", 64, "#FFE0A030"], ["hazard", 4, "#FFFF4D5E"], ["water", 8, "#FF3FA9FF"],
+            ["barrier", 16, "#FFFF9A2E"], ["gate", 32, "#FFD96BFF"]];
+        const RM_LAYERS = [["tiles", 0], ["doors", 33], ["blocks", 86], ["liquid", 8], ["zones", 0]];
+        const RM_OBJECTS = [["hoverpad", "float", 0, "blocks", "#FF00E5C0"], ["jolt lift", "float", 1, "blocks", "#FFFFFFFF"],
+            ["mov crate", "float", 2, "blocks", "#FFC79A5B"], ["strider", "float", 3, "blocks", "#FF9AE66E"], ["work lift", "float", 4, "blocks", "#FF8FA8FF"],
+            ["magma plat", "liquidp", 0, "blocks", "#FFFF6A00"], ["fountain", "liquidp", 1, "blocks", "#FF00CFFF"],
+            ["repellent", "repel", 0, "zones", "#70FF2040"], ["jump hint", "trigger", 0, "zones", "#7000FF80"], ["guided fall", "fall", 0, "zones", "#70FFE000"]];
+        const RM_CHAINABLE = [0, 2, 4];
+        let rmEd = null;
+        let layerHandler = null, layerDone = null;
+        function pollLayers() {
+            const now = rpc.exports.roomLayersStatus();
+            showResult("room layers", now);
+            if (now.state === "planning") { layerHandler.postDelayed(runner("RoomLayers", pollLayers), 100); return; }
+            const done = layerDone;
+            layerDone = null;
+            if (done) done(now.state === "done" ? "" : String(now.error));
+        }
+        function dumpLayers(path, done) {
+            if (!layerHandler) layerHandler = Java.use("android.os.Handler").$new(Java.use("android.os.Looper").getMainLooper());
+            const start = rpc.exports.roomLayersStart(path);
+            showResult("room layers", start);
+            if (!start.ok) { done(String(start.error)); return; }
+            layerDone = done;
+            layerHandler.postDelayed(runner("RoomLayers", pollLayers), 100);
+        }
+        function dumpRoom(path) {
+            if (!rmEd) rmEd = buildRoomEditor();
+            const show = function () {
+                if (path.toLowerCase() !== rmEd.state.path.toLowerCase() || !rmEd.state.undo.length) rmEd.load(path, true);
+            };
+            show();
+            dumpLayers(path, function (error) {
+                show();
+                if (error) showResult("layers not dumped", error);
+            });
+        }
+        function paintLevel(rect, d, S, shown) {
+            const tileColors = RM_TILES.map(function (c) { return Color.parseColor(c[1]); });
+            const lava = d.world === "Workshop" || d.world === "Chasm";
+            const runs = function (colorAt, inset) {
+                for (let y = 0; y < d.h; y++) for (let x = 0; x < d.w;) {
+                    const color = colorAt(y * d.w + x);
+                    let end = x + 1;
+                    while (end < d.w && colorAt(y * d.w + end) === color) end++;
+                    if (color !== null) rect(x * S + inset, y * S + inset, (end - x) * S - 2 * inset, S - 2 * inset, color);
+                    x = end;
+                }
+            };
+            runs(function (i) { const v = d.t[i]; return v >= 0 && RM_TILES[v] && shown(RM_TILES[v][0]) ? tileColors[v] : null; }, 0);
+            RM_MARKS.forEach(function (mark) {
+                if (!shown(mark[0])) return;
+                const color = Color.parseColor(mark[0] === "water" && lava ? "#FFFF6A00" : mark[2]);
+                runs(function (i) { return d.m[i] & mark[1] ? color : null; }, S < 4 ? 0 : Math.floor(S * 0.2));
+            });
+            if (shown("movers")) (d.o || []).forEach(function (o) {
+                const def = RM_OBJECTS.find(function (r) { return r[1] === o.k && r[2] === o.type; });
+                if (!def) return;
+                const color = Color.parseColor(def[4]), w = o.w > 0 ? o.w : 1, h = o.h > 0 ? o.h : 1;
+                o.pts.forEach(function (p) { rect(Math.floor(p[0] - w / 2 + 0.01) * S, (d.h - Math.ceil(p[1] + h / 2 - 0.01)) * S, Math.ceil(w) * S, Math.ceil(h) * S, color); });
+            });
+            [["decor", "#FFB48CFF"], ["enemies", "#FFFF2020"]].forEach(function (kind) {
+                if (!d[kind[0]] || !shown(kind[0])) return;
+                const color = Color.parseColor(kind[1]);
+                d[kind[0]].forEach(function (p) { rect(p[0] * S, p[1] * S, S, S, color); });
+            });
+        }
+        function paintPreview(view, d) {
+            const Bitmap = Java.use("android.graphics.Bitmap"), BitmapConfig = Java.use("android.graphics.Bitmap$Config");
+            const S = Math.max(1, Math.min(8, Math.floor(640 / d.w)));
+            const bmp = Bitmap.createBitmap.overload("int", "int", "android.graphics.Bitmap$Config").call(Bitmap, d.w * S, d.h * S, BitmapConfig.ARGB_8888.value);
+            const canvas = Java.use("android.graphics.Canvas").$new(bmp), paint = Java.use("android.graphics.Paint").$new();
+            paintLevel(function (x, y, w, h, color) {
+                paint.setColor(color);
+                canvas.drawRect.overload("float", "float", "float", "float", "android.graphics.Paint").call(canvas, x, y, x + w, y + h, paint);
+            }, d, S, function (name) { return name !== "decor" && name !== "enemies"; });
+            view.setImageBitmap(bmp);
+        }
+        function buildRoomEditor() {
+            const tileColors = RM_TILES.map(function (d) { return Color.parseColor(d[1]); });
+            const markColors = RM_MARKS.map(function (d) { return Color.parseColor(d[2]); });
+            const lineColor = Color.parseColor("#FF2A2A2A"), selColor = Color.parseColor("#66FFFFFF");
+            const st = { path: "", w: 0, h: 0, t: [], m: [], o: [], om: [], path2: [], show: { tiles: true, doors: true, blocks: true, liquid: true, zones: true }, tool: "paint", brush: { layer: "t", v: 1 }, sel: null, clip: null, undo: [], redo: [], start: null, base: null, chain: -1, tap: null, swallow: false, hl: [] };
+            const shell = editorShell(), status = shell.status;
+            const objColors = RM_OBJECTS.map(function (d) { return Color.parseColor(d[4]); });
+            function objIndex(o) { for (let n = 0; n < RM_OBJECTS.length; n++) if (RM_OBJECTS[n][1] === o.k && RM_OBJECTS[n][2] === o.type) return n; return -1; }
+            function layerOf(o) { return o.k === "float" || o.k === "liquidp" ? "blocks" : "zones"; }
+            function visibleBits() { return RM_LAYERS.reduce(function (bits, l) { return st.show[l[0]] ? bits | l[1] : bits; }, 0); }
+            function cellsOf(o, p) {
+                const w = o.w > 0 ? o.w : 1, h = o.h > 0 ? o.h : 1;
+                return { x0: Math.floor(p[0] - w / 2 + 0.01), x1: Math.ceil(p[0] + w / 2 - 0.01) - 1,
+                    y0: st.h - Math.ceil(p[1] + h / 2 - 0.01), y1: st.h - 1 - Math.floor(p[1] - h / 2 + 0.01) };
+            }
+            function rasterize() {
+                st.om = new Array(st.w * st.h).fill(0); st.path2 = new Array(st.w * st.h).fill(0); st.hl = new Array(st.w * st.h).fill(0);
+                const chained = st.o[st.chain];
+                const set = function (list, x, y, n) { if (x >= 0 && y >= 0 && x < st.w && y < st.h) list[y * st.w + x] |= 1 << n; };
+                st.o.forEach(function (o) {
+                    const n = objIndex(o);
+                    if (n < 0 || !st.show[layerOf(o)]) return;
+                    o.pts.forEach(function (p, i) {
+                        const r = cellsOf(o, p);
+                        for (let y = r.y0; y <= r.y1; y++) for (let x = r.x0; x <= r.x1; x++) set(st.om, x, y, n);
+                        if (o === chained) for (let y = r.y0; y <= r.y1; y++) for (let x = r.x0; x <= r.x1; x++) if (x >= 0 && y >= 0 && x < st.w && y < st.h) st.hl[y * st.w + x] = 1;
+                        const loops = o.k === "float" && o.pts.length > 2 && RM_CHAINABLE.indexOf(o.type) >= 0;
+                        const q = o.pts[i + 1] || (loops ? o.pts[0] : null);
+                        if (!q) return;
+                        const steps = Math.ceil(Math.max(Math.abs(q[0] - p[0]), Math.abs(q[1] - p[1]), 1));
+                        for (let k = 0; k <= steps; k++) set(st.path2, Math.floor(p[0] + (q[0] - p[0]) * k / steps), st.h - 1 - Math.floor(p[1] + (q[1] - p[1]) * k / steps), n);
+                    });
+                });
+            }
+            function redraw() { rasterize(); grid.redraw(); }
+            const grid = makeGridCanvas({
+                sig: function (x, y) {
+                    const i = y * st.w + x;
+                    return [st.show.tiles ? st.t[i] : -1, st.m[i] & visibleBits(), st.om[i], st.path2[i], st.hl[i], isSel(x, y) ? 1 : 0].join(",");
+                },
+                paintCell: function (g, x, y, px, py, S) {
+                    const i = y * st.w + x, bits = st.m[i] & visibleBits();
+                    g.rect(px, py, S, S, lineColor);
+                    g.rect(px, py, S - 1, S - 1, st.show.tiles ? tileColors[st.t[i]] || tileColors[0] : tileColors[0]);
+                    for (let n = 0; n < RM_OBJECTS.length; n++) {
+                        if (st.om[i] & (1 << n)) g.rect(px, py + Math.floor(S * 0.25), S - 1, Math.max(1, Math.floor(S * 0.5)), objColors[n]);
+                        else if (st.path2[i] & (1 << n)) g.rect(px + Math.floor(S * 0.4), py + Math.floor(S * 0.4), Math.max(1, Math.floor(S * 0.2)), Math.max(1, Math.floor(S * 0.2)), objColors[n]);
+                    }
+                    let inset = Math.floor(S * 0.2);
+                    for (let k = 0; k < RM_MARKS.length; k++) {
+                        if (!(bits & RM_MARKS[k][1]) || S - 1 - 2 * inset < 1) continue;
+                        g.rect(px + inset, py + inset, S - 1 - 2 * inset, S - 1 - 2 * inset, markColors[k]);
+                        inset += Math.max(1, Math.floor(S * 0.12));
+                    }
+                    if (isSel(x, y) || st.hl[i]) g.rect(px, py, S, S, selColor);
+                },
+                stroke: stroke
+            });
+            function isSel(x, y) { const s = st.sel; return !!s && x >= s.x0 && x <= s.x1 && y >= s.y0 && y <= s.y1; }
+            function copyObjects(list) { return JSON.parse(JSON.stringify(list)); }
+            function snap() { return { w: st.w, h: st.h, t: st.t.slice(), m: st.m.slice(), o: copyObjects(st.o) }; }
+            function restore(s) {
+                const resized = s.w !== st.w || s.h !== st.h;
+                st.w = s.w; st.h = s.h; st.t = s.t.slice(); st.m = s.m.slice(); st.o = copyObjects(s.o);
+                if (!st.o[st.chain]) st.chain = -1;
+                if (resized) { st.sel = null; rasterize(); grid.setSize(st.w, st.h); } else redraw();
+            }
+            function remember() { st.undo.push(snap()); if (st.undo.length > 40) st.undo.shift(); st.redo = []; }
+            function put(x, y) {
+                if (x < 0 || y < 0 || x >= st.w || y >= st.h) return;
+                const i = y * st.w + x, b = st.brush;
+                if (b.layer === "t") st.t[i] = b.v;
+                else st.m[i] = b.v ? ((st.m[i] & (b.v === 2 ? ~64 : b.v === 64 ? ~2 : ~0)) | b.v) : (st.m[i] & ~visibleBits());
+            }
+            function line(a, b) {
+                const n = Math.max(Math.abs(b[0] - a[0]), Math.abs(b[1] - a[1]), 1);
+                for (let k = 0; k <= n; k++) put(Math.round(a[0] + (b[0] - a[0]) * k / n), Math.round(a[1] + (b[1] - a[1]) * k / n));
+            }
+            function bucket(c) {
+                const layer = st.brush.layer === "t" ? st.t : st.m;
+                const from = layer[c[1] * st.w + c[0]], seen = {}, todo = [c];
+                while (todo.length) {
+                    const p = todo.pop(), x = p[0], y = p[1], i = y * st.w + x;
+                    if (x < 0 || y < 0 || x >= st.w || y >= st.h || seen[i] || layer[i] !== from) continue;
+                    seen[i] = true;
+                    todo.push([x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]);
+                }
+                for (const i in seen) put(i % st.w, Math.floor(i / st.w));
+            }
+            function area(a, b) { return { x0: Math.min(a[0], b[0]), y0: Math.min(a[1], b[1]), x1: Math.max(a[0], b[0]), y1: Math.max(a[1], b[1]) }; }
+            function placeObject(a, c) {
+                const b = st.brush, mid = function (p) { return [p[0] + 0.5, st.h - 1 - p[1] + 0.5]; };
+                if (b.erase) {
+                    for (let n = st.o.length - 1; n >= 0; n--) {
+                        const o = st.o[n];
+                        if (!st.show[layerOf(o)]) continue;
+                        const hit = o.pts.some(function (p) { const r = cellsOf(o, p); return c[0] >= r.x0 && c[0] <= r.x1 && c[1] >= r.y0 && c[1] <= r.y1; });
+                        if (hit) { st.o.splice(n, 1); return; }
+                    }
+                    return;
+                }
+                const o = { k: b.k, type: b.type, w: 0, h: 0, pts: [mid(c)] };
+                if (b.k === "float") {
+                    const like = st.o.filter(function (p) { return p.k === "float" && p.type === b.type; })[0];
+                    o.w = like ? like.w : 3; o.h = like ? like.h : 1;
+                    o.pts = a[0] === c[0] && a[1] === c[1] ? [mid(c)] : [mid(a), mid(c)];
+                    o.count = like ? like.count : 1; o.speed = like ? like.speed : 2; o.easing = like ? like.easing : 0; o.timeOffset = like ? like.timeOffset : 0;
+                } else if (b.k !== "liquidp") {
+                    const r = area(a, c);
+                    o.w = r.x1 - r.x0 + 1; o.h = r.y1 - r.y0 + 1;
+                    o.pts = [[r.x0 + o.w / 2, st.h - r.y0 - o.h / 2]];
+                }
+                st.o.push(o);
+            }
+            const midOf = function (p) { return [p[0] + 0.5, st.h - 1 - p[1] + 0.5]; };
+            function chainStatus() {
+                const o = st.o[st.chain];
+                setText(status, "chaining " + RM_OBJECTS[objIndex(o)][0] + ": " + o.pts.length + " point(s), tap to add, double tap to finish");
+            }
+            function endChain() {
+                if (st.chain < 0) return;
+                const o = st.o[st.chain];
+                st.chain = -1;
+                setText(status, o ? "path done: " + o.pts.length + " point(s)" + (o.pts.length > 2 ? ", loops back to the first" : "") : "path done");
+                if (st.w) redraw();
+            }
+            function doubleTap(c) {
+                if (st.undo.length) restore(st.undo.pop());
+                if (st.chain >= 0) { endChain(); return; }
+                let hit = -1;
+                for (let n = st.o.length - 1; n >= 0 && hit < 0; n--) {
+                    const o = st.o[n];
+                    if (o.k !== "float" || !st.show.blocks) continue;
+                    if (o.pts.some(function (p) { const r = cellsOf(o, p); return c[0] >= r.x0 && c[0] <= r.x1 && c[1] >= r.y0 && c[1] <= r.y1; })) hit = n;
+                }
+                const type = hit >= 0 ? st.o[hit].type : st.brush.type;
+                if (RM_CHAINABLE.indexOf(type) < 0) { setText(status, "this one only moves between two points: drag to place it"); return; }
+                remember();
+                if (hit < 0) { placeObject(c, c); hit = st.o.length - 1; }
+                st.chain = hit;
+                redraw();
+                chainStatus();
+            }
+            function chainStroke(phase, c) {
+                if (phase === "down") { remember(); st.base = snap(); }
+                st.o = copyObjects(st.base.o);
+                const o = st.o[st.chain], p = midOf(c), last = o.pts[o.pts.length - 1];
+                if (p[0] !== last[0] || p[1] !== last[1]) o.pts.push(p);
+                redraw();
+                chainStatus();
+            }
+            function stroke(phase, c, prev) {
+                if (!st.w) return;
+                const tool = st.tool;
+                const movers = st.brush.layer === "o" && st.brush.k === "float" && tool !== "select" && tool !== "paste";
+                if (phase === "down") {
+                    const t = st.tap;
+                    st.tap = null;
+                    st.swallow = !!t && movers && Date.now() - t.time < 350 && Math.abs(t.c[0] - c[0]) <= 1 && Math.abs(t.c[1] - c[1]) <= 1;
+                    st.start = c;
+                    if (st.swallow) { doubleTap(c); return; }
+                }
+                if (st.swallow) return;
+                if (phase === "up" && movers && c[0] === st.start[0] && c[1] === st.start[1]) st.tap = { time: Date.now(), c: c };
+                if (st.chain >= 0 && movers) { chainStroke(phase, c); return; }
+                if (phase === "down") {
+                    if (tool !== "select") remember();
+                    st.base = snap();
+                }
+                if (st.brush.layer === "o" && tool !== "select" && tool !== "paste") {
+                    if (phase === "down" && st.brush.erase) placeObject(c, c);
+                    else if (!st.brush.erase) { st.o = copyObjects(st.base.o); placeObject(st.start, c); }
+                }
+                else if (tool === "paint") { if (phase !== "up") line(prev, c); }
+                else if (tool === "bucket") { if (phase === "down") bucket(c); }
+                else if (tool === "paste") { if (phase === "down") paste(c); }
+                else if (tool === "select") { st.sel = area(st.start, c); }
+                else {
+                    st.t = st.base.t.slice(); st.m = st.base.m.slice();
+                    if (tool === "line") line(st.start, c);
+                    else {
+                        const r = area(st.start, c);
+                        for (let y = r.y0; y <= r.y1; y++) for (let x = r.x0; x <= r.x1; x++) put(x, y);
+                    }
+                }
+                redraw();
+            }
+            function region() { return st.sel || { x0: 0, y0: 0, x1: st.w - 1, y1: st.h - 1 }; }
+            function copy(cut) {
+                const r = region(), bits = visibleBits(), clip = { w: r.x1 - r.x0 + 1, h: r.y1 - r.y0 + 1, t: [], m: [], bits: bits, tiles: st.show.tiles };
+                if (cut) remember();
+                for (let y = r.y0; y <= r.y1; y++) for (let x = r.x0; x <= r.x1; x++) {
+                    const i = y * st.w + x;
+                    clip.t.push(st.t[i]); clip.m.push(st.m[i] & bits);
+                    if (cut) { if (st.show.tiles) st.t[i] = 0; st.m[i] &= ~bits; }
+                }
+                st.clip = clip;
+                setText(status, (cut ? "cut " : "copied ") + clip.w + "x" + clip.h);
+                redraw();
+            }
+            function paste(c) {
+                const k = st.clip;
+                if (!k) return;
+                const bits = k.bits & visibleBits();
+                for (let y = 0; y < k.h; y++) for (let x = 0; x < k.w; x++) {
+                    const X = c[0] + x, Y = c[1] + y;
+                    if (X >= st.w || Y >= st.h) continue;
+                    const i = Y * st.w + X;
+                    if (k.tiles && st.show.tiles) st.t[i] = k.t[y * k.w + x];
+                    st.m[i] = (st.m[i] & ~bits) | (k.m[y * k.w + x] & bits);
+                }
+            }
+            function mirror(vertical) {
+                if (!st.w) return;
+                const r = region(), old = snap(), bits = visibleBits();
+                remember();
+                for (let y = r.y0; y <= r.y1; y++) for (let x = r.x0; x <= r.x1; x++) {
+                    const from = (vertical ? r.y0 + r.y1 - y : y) * st.w + (vertical ? x : r.x0 + r.x1 - x), i = y * st.w + x;
+                    if (st.show.tiles) st.t[i] = old.t[from];
+                    st.m[i] = (st.m[i] & ~bits) | (old.m[from] & bits);
+                }
+                st.o.forEach(function (o) {
+                    const p0 = o.pts[0], col = Math.floor(p0[0]), row = st.h - 1 - Math.floor(p0[1]);
+                    if (!st.show[layerOf(o)] || col < r.x0 || col > r.x1 || row < r.y0 || row > r.y1) return;
+                    o.pts = o.pts.map(function (p) { return vertical ? [p[0], 2 * st.h - r.y0 - r.y1 - 1 - p[1]] : [r.x0 + r.x1 + 1 - p[0], p[1]]; });
+                });
+                redraw();
+            }
+            function preview() { paintPreview(wgRoomPreview, { w: st.w, h: st.h, t: st.t, m: st.m, o: st.o, world: st.path.split("/")[0] }); }
+            function load(path, noDump) {
+                const d = rpc.exports.getRoomData(path || null);
+                if (!d || !d.ok) { setText(status, "load failed: " + (d && d.error)); return; }
+                showPin(d.pinned);
+                nameLiquid(d.path.split("/")[0]);
+                st.path = d.path; st.w = d.w; st.h = d.h; st.t = []; st.m = []; st.sel = null; st.undo = []; st.redo = []; st.chain = -1; st.tap = null;
+                for (let y = d.h - 1; y >= 0; y--) for (let x = 0; x < d.w; x++) { st.t.push(d.t[y * d.w + x]); st.m.push(d.m[y * d.w + x]); }
+                st.o = d.o || [];
+                const planNote = overlayPlan();
+                rasterize();
+                grid.setSize(st.w, st.h);
+                setTimeout(function () { Java.scheduleOnMainThread(grid.fit); }, 150);
+                setText(status, st.path + "  " + st.w + "x" + st.h + "  " + (planNote || "with planned layers"));
+                console.log("[room editor] " + st.path + ": " + (planNote || "planned layers shown"));
+                setEditableText(wIn.view, String(st.w));
+                setEditableText(hIn.view, String(st.h));
+                preview();
+                if (noDump || !planNote || planNote.indexOf("already applied") >= 0) return;
+                const loaded = st.path;
+                setText(status, loaded + " - dumping layers...");
+                dumpLayers(loaded, function (error) {
+                    if (st.path !== loaded) return;
+                    if (error) setText(status, loaded + " - layers not dumped: " + error);
+                    else if (!st.undo.length) load(loaded, true);
+                    else setText(status, "layers dumped - RELOAD to show them");
+                });
+            }
+            let pinButton = null;
+            function showPin(on) { st.pinned = !!on; setText(pinButton, on ? "UNFORCE" : "FORCE IN RUN"); }
+            function togglePin() {
+                if (!st.w) return;
+                const res = rpc.exports.setRoomPin(st.path, !st.pinned);
+                if (!res || !res.ok) { setText(status, "force failed: " + (res && res.error)); return; }
+                showPin(res.pinned);
+                setText(status, res.pinned ? st.path + " will be picked for the next " + st.path.split("/")[0] + " run" : st.path + " back to its normal chance");
+                console.log("[room editor] forced rooms: " + (res.allPinned.join(", ") || "none"));
+            }
+            function apply() {
+                if (!st.w) return;
+                endChain();
+                let t = "", m = "", keep = 0;
+                const base = st.base && st.base.m.length === st.m.length ? st.base : null;
+                if (base) [2, 4, 8, 16, 64].forEach(function (bit) {
+                    if (!(visibleBits() & bit) && st.m.every(function (v, i) { return (v & bit) === (base.m[i] & bit); })) keep |= bit;
+                });
+                for (let y = st.h - 1; y >= 0; y--) for (let x = 0; x < st.w; x++) {
+                    const i = y * st.w + x;
+                    t += st.t[i];
+                    const v = keep ? (st.m[i] & ~keep) | (base.orig[i] & keep) : st.m[i];
+                    m += (v < 16 ? "0" : "") + v.toString(16);
+                }
+                const json = JSON.stringify({ w: st.w, h: st.h, t: t, m: m, o: base && !st.show.blocks && JSON.stringify(st.o) === base.o ? base.origO : st.o, p: st.p });
+                const res = rpc.exports.setRoomData(st.path, json);
+                console.log("[room editor] apply " + st.path + ": " + (res && res.ok ? "wrote " + res.written.join(", ") + ", " + st.o.length + " objects" : res && res.error));
+                setText(status, res && res.ok ? "applied " + st.path + " (wrote " + res.written.join(", ") + ")" + (res.warning ? " - " + res.warning : "") : "apply failed: " + (res && res.error));
+                if (res && res.ok) { rpc.exports.markRoomLayersApplied(st.path); preview(); }
+                if (res && res.ok && typeof globalThis.__coreboundBridgeEvent === "function") {
+                    globalThis.__coreboundBridgeEvent("uiApplied", { line: "wg setdata " + st.path + " " + json, key: "wg.ascii|" + st.path.toLowerCase() });
+                }
+            }
+            function overlayPlan() {
+                st.p = []; st.base = null;
+                const d = rpc.exports.getRoomLayers(st.path);
+                if (!d || !d.ok) return String(d && d.error);
+                if (d.applied) return "layers already applied, press DUMP to refresh";
+                if (d.w !== st.w || d.h !== st.h) return "dump is " + d.w + "x" + d.h + ", press DUMP again";
+                const l = d.layers, orig = st.m.slice(), origO = copyObjects(st.o);
+                const mark = function (x, y, bit) {
+                    if (x >= 0 && y >= 0 && x < st.w && y < st.h) st.m[(st.h - 1 - y) * st.w + x] |= bit;
+                };
+                l.platforms.forEach(function (p) { for (let k = 0; k < p.width; k++) mark(p.x + k, p.y, 2); });
+                (l.breakables || []).forEach(function (p) { for (let k = 0; k < p.width; k++) mark(p.x + k, p.y, 64); });
+                l.hazards.forEach(function (p) { for (let k = 0; k < p.width; k++) mark(p.x + k, p.y, 4); });
+                l.water.forEach(function (p) { for (let j = 0; j < p.maxDepth; j++) for (let k = 0; k < p.width; k++) mark(p.x + k, p.y - j, 8); });
+                l.barriers.forEach(function (p) { for (let k = 0; k < p.height; k++) mark(p.x, p.y + k, 16); });
+                const key = function (o) { return o.k + o.type + ":" + Math.round(o.pts[0][0]) + "," + Math.round(o.pts[0][1]); };
+                const have = origO.map(key);
+                l.objects.forEach(function (o) { if (have.indexOf(key(o)) < 0) st.o.push(o); });
+                st.p = l.platforms;
+                st.base = { m: st.m.slice(), o: JSON.stringify(st.o), orig: orig, origO: origO };
+                return "";
+            }
+            function resize() {
+                const w = parseInt(textValue(wIn.view), 10), h = parseInt(textValue(hIn.view), 10);
+                if (!st.w || !(w > 0 && w <= 200 && h > 0 && h <= 200)) { setText(status, "size must be 1-200"); return; }
+                remember();
+                const t = [], m = [];
+                for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+                    const oy = y - h + st.h, ok = x < st.w && oy >= 0;
+                    t.push(ok ? st.t[oy * st.w + x] : 0); m.push(ok ? st.m[oy * st.w + x] : 0);
+                }
+                st.w = w; st.h = h; st.t = t; st.m = m; st.sel = null;
+                rasterize();
+                grid.setSize(w, h);
+            }
+            const toolButtons = {}, brushButtons = [];
+            let liquidButton = null;
+            function nameLiquid(world) {
+                const lava = world === "Workshop" || world === "Chasm";
+                markColors[4] = Color.parseColor(lava ? "#FFFF6A00" : RM_MARKS[4][2]);
+                setText(liquidButton, lava ? "lava" : RM_MARKS[4][0]);
+                liquidButton.setTextColor(markColors[4]);
+            }
+            function pickTool(name) {
+                endChain();
+                st.tool = name;
+                shell.select(Object.keys(toolButtons).map(function (k) { return toolButtons[k]; }), toolButtons[name]);
+            }
+            function pickBrush(n) {
+                endChain();
+                shell.select(brushButtons.map(function (b) { return b.view; }), brushButtons[n].view);
+                st.brush = brushButtons[n].brush;
+                if (st.brush.show && !st.show[st.brush.show]) toggleLayer(st.brush.show);
+                if (st.tool === "select" || st.tool === "paste") pickTool("paint");
+            }
+            shell.viewControls(grid);
+            const file = shell.group("room", 3);
+            file("APPLY", apply);
+            file("RELOAD", function () { load(st.path); });
+            pinButton = file("FORCE IN RUN", togglePin);
+            const draw = shell.group("draw", 2);
+            ["paint", "bucket", "line", "rect"].forEach(function (n) { toolButtons[n] = draw(n.toUpperCase(), function () { pickTool(n); }); });
+            const history = shell.group("history", 2);
+            history("UNDO", function () { if (st.undo.length) { st.redo.push(snap()); restore(st.undo.pop()); } });
+            history("REDO", function () { if (st.redo.length) { st.undo.push(snap()); restore(st.redo.pop()); } });
+            const selection = shell.group("selection", 2);
+            toolButtons.select = selection("SELECT", function () { pickTool("select"); });
+            selection("DESELECT", function () { st.sel = null; redraw(); });
+            selection("COPY", function () { copy(false); });
+            selection("CUT", function () { copy(true); });
+            toolButtons.paste = selection("PASTE", function () { pickTool("paste"); });
+            const transform = shell.group("transform", 2);
+            transform("MIRROR H", function () { mirror(false); });
+            transform("MIRROR V", function () { mirror(true); });
+            const layerButtons = {};
+            function paintLayerButton(name) {
+                const b = layerButtons[name], on = st.show[name];
+                box(b, on ? C.accentDark : C.section, 3, on ? C.accent : C.border);
+                b.setTextColor(on ? C.text : C.muted);
+            }
+            function toggleLayer(name) {
+                st.show[name] = !st.show[name];
+                paintLayerButton(name);
+                if (st.w) redraw();
+            }
+            const layers = shell.group("layers (lit = shown and editable)", 3);
+            RM_LAYERS.forEach(function (l) { layerButtons[l[0]] = layers(l[0], function () { toggleLayer(l[0]); }); paintLayerButton(l[0]); });
+            function swatch(add, name, color, brush) {
+                const n = brushButtons.length;
+                const b = add(name, function () { pickBrush(n); });
+                b.setTextColor(color);
+                brushButtons.push({ view: b, brush: brush });
+                return b;
+            }
+            const tiles = shell.group("tiles", 2);
+            RM_TILES.forEach(function (d, i) { swatch(tiles, d[0], i ? tileColors[i] : C.text, { layer: "t", v: i, show: "tiles" }); });
+            const marks = shell.group("markers", 2);
+            RM_MARKS.forEach(function (d, i) {
+                const layer = RM_LAYERS.filter(function (l) { return l[1] & d[1]; })[0][0];
+                const b = swatch(marks, d[0], markColors[i], { layer: "m", v: d[1], show: layer });
+                if (d[0] === "water") liquidButton = b;
+            });
+            swatch(marks, "no marker", C.text, { layer: "m", v: 0 });
+            const objects = shell.group("objects (drag: zone or route)", 2);
+            RM_OBJECTS.forEach(function (d, i) { swatch(objects, d[0], objColors[i] | 0xFF000000, { layer: "o", k: d[1], type: d[2], show: d[3] }); });
+            swatch(objects, "erase object", C.text, { layer: "o", erase: true });
+            const size = shell.group("size (width, height)", 1);
+            const sizeRow = row(size.card);
+            const wIn = input("W", 1), hIn = input("H", 1);
+            sizeRow.addView(wIn.view, wIn.lp);
+            sizeRow.addView(hIn.view, hIn.lp);
+            size("RESIZE", resize);
+            pickTool("paint");
+            pickBrush(1);
+            return { shell: shell, state: st, load: load };
+        }
+        function openRoomEditor(path) {
+            try {
+                if (!rmEd) rmEd = buildRoomEditor();
+                rmEd.shell.show();
+                if (path && (path.toLowerCase() !== rmEd.state.path.toLowerCase() || !rmEd.state.undo.length)) rmEd.load(path);
             } catch (e) {
-                console.log("[world editor] open failed: " + e);
-                showResult("world editor FAILED", String(e));
+                console.log("[room editor] open failed: " + e);
+                showResult("room editor FAILED", String(e));
             }
         }
-        function closeWorldEditor() {
-            try { if (wgWindow) wgWindow.dismiss(); } catch (e) {}
-            wgWindow = null;
-            globalThis.__coreboundWgWindow = null;
+        let spEd = null;
+        function detectSpriteGrid(p, w, h) {
+            const differs = function (a, b) {
+                const aa = a >>> 24, ba = b >>> 24;
+                let d = Math.abs(aa - ba);
+                for (let s = 0; s <= 16; s += 8) d += Math.abs(((a >> s) & 255) * aa - ((b >> s) & 255) * ba) / 255;
+                return d > 40;
+            };
+            const ex = new Array(w).fill(0), ey = new Array(h).fill(0);
+            for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+                if (x && differs(p[y * w + x], p[y * w + x - 1])) ex[x]++;
+                if (y && differs(p[y * w + x], p[(y - 1) * w + x])) ey[y]++;
+            }
+            function peaks(e) {
+                const sorted = e.slice(1).sort(function (a, b) { return a - b; });
+                const floor = sorted[Math.floor(sorted.length / 2)] || 0;
+                return e.map(function (v) { return Math.max(0, v - floor); });
+            }
+            function best(e, size) {
+                let total = 0;
+                for (let i = 1; i < e.length; i++) total += e[i];
+                let top = { share: 0, off: 0 };
+                for (let o = 0; o < size && total; o++) {
+                    let sum = 0;
+                    for (let i = o || size; i < e.length; i += size) sum += e[i];
+                    if (sum / total > top.share) top = { share: sum / total, off: o };
+                }
+                return top;
+            }
+            const px = peaks(ex), py = peaks(ey);
+            function rate(size) {
+                const a = best(px, size), b = best(py, size), share = (a.share + b.share) / 2;
+                return { size: size, ox: a.off, oy: b.off, share: share, score: share - 1 / size };
+            }
+            const usual = rate(12);
+            let found = usual;
+            for (let size = 6; size <= Math.min(32, w, h); size++) {
+                const r = rate(size);
+                if (r.score > found.score && r.score > usual.score + 0.12) found = r;
+            }
+            found.weak = found.share < 0.45;
+            if (found.weak) found = { size: 12, ox: usual.ox, oy: usual.oy, share: usual.share, weak: true };
+            if (w % found.size === 0 && best(px, found.size).off !== 0 && rate(found.size).share < 0.8) found.ox = 0;
+            if (h % found.size === 0 && best(py, found.size).off !== 0 && rate(found.size).share < 0.8) found.oy = 0;
+            return found;
         }
+        function triHit(mode, tu, tv, x, y, n) {
+            if (mode === "full") return true;
+            const a = 2 * x + 1 - n, b = 2 * y + 1 - n;
+            if (mode === "half") {
+                if (tu < 0.5) return tv < 0.5 ? a + b <= 0 : b >= a;
+                return tv < 0.5 ? a >= b : a + b >= 0;
+            }
+            const u = tu - 0.5, v = tv - 0.5;
+            if (Math.abs(v) >= Math.abs(u)) {
+                if ((v < 0 ? -b : b) < Math.abs(a)) return false;
+                return mode === "quarter" || (u < 0 ? a <= 0 : a >= 0);
+            }
+            if ((u < 0 ? -a : a) < Math.abs(b)) return false;
+            return mode === "quarter" || (v < 0 ? b <= 0 : b >= 0);
+        }
+        function buildSpriteEditor() {
+            const Bitmap = Java.use("android.graphics.Bitmap"), BitmapConfig = Java.use("android.graphics.Bitmap$Config");
+            const Paint = Java.use("android.graphics.Paint"), Rect = Java.use("android.graphics.Rect");
+            const paint = Paint.$new(), linePaint = Paint.$new();
+            paint.setFilterBitmap(false);
+            linePaint.setColor(Color.parseColor("#55FFFFFF"));
+            const bg = Color.parseColor("#FF202020");
+            const st = { w: 0, h: 0, px: null, bmp: null, size: 12, ox: 0, oy: 0, lines: 1, tool: "brush", mode: "half", color: -1, pen: 1, undo: [], redo: [], change: null };
+            const shell = editorShell(), status = shell.status;
+            const grid = makeGridCanvas({
+                free: true,
+                key: function (c) {
+                    if (st.mode === "pixel") return Math.floor(c[0]) + "," + Math.floor(c[1]);
+                    const u = (c[0] - st.ox) / st.size, v = (c[1] - st.oy) / st.size, i = Math.floor(u), j = Math.floor(v);
+                    const a = u - i - 0.5, b = v - j - 0.5;
+                    return i + "," + j + "," + (a > 0) + (b > 0) + (Math.abs(a) > Math.abs(b));
+                },
+                stroke: stroke
+            });
+            function repaint(x0, y0, x1, y1) {
+                const S = grid.scale, cv = grid.canvas;
+                x0 = Math.max(0, x0); y0 = Math.max(0, y0); x1 = Math.min(st.w, x1); y1 = Math.min(st.h, y1);
+                if (x1 <= x0 || y1 <= y0) return;
+                grid.rect(x0 * S, y0 * S, (x1 - x0) * S, (y1 - y0) * S, bg);
+                cv.drawBitmap.overload("android.graphics.Bitmap", "android.graphics.Rect", "android.graphics.Rect", "android.graphics.Paint")
+                    .call(cv, st.bmp, Rect.$new(x0, y0, x1, y1), Rect.$new(x0 * S, y0 * S, x1 * S, y1 * S), paint);
+                if (st.lines) {
+                    const pixel = st.mode === "pixel", n = pixel ? 1 : st.size, line = function (a, b, c, d) {
+                        cv.drawLine.overload("float", "float", "float", "float", "android.graphics.Paint").call(cv, a * S, b * S, c * S, d * S, linePaint);
+                    };
+                    cv.save();
+                    cv.clipRect.overload("int", "int", "int", "int").call(cv, x0 * S, y0 * S, x1 * S, y1 * S);
+                    const ox = pixel ? 0 : st.ox, oy = pixel ? 0 : st.oy;
+                    const gx = ox + Math.floor((x0 - ox) / n) * n, gy = oy + Math.floor((y0 - oy) / n) * n;
+                    for (let x = gx; x <= x1; x += n) line(x, y0, x, y1);
+                    for (let y = gy; y <= y1; y += n) line(x0, y, x1, y);
+                    if (st.lines === 2 && !pixel) for (let y = gy; y < y1; y += n) for (let x = gx; x < x1; x += n) { line(x, y, x + n, y + n); line(x + n, y, x, y + n); }
+                    cv.restore();
+                }
+                grid.view.invalidate();
+            }
+            function all() { repaint(0, 0, st.w, st.h); }
+            const dirty = { x0: 0, y0: 0, x1: 0, y1: 0 };
+            function setPx(i, color) {
+                const x = i % st.w, y = Math.floor(i / st.w);
+                st.px[i] = color;
+                st.bmp.setPixel(x, y, color);
+                dirty.x0 = Math.min(dirty.x0, x); dirty.y0 = Math.min(dirty.y0, y);
+                dirty.x1 = Math.max(dirty.x1, x + 1); dirty.y1 = Math.max(dirty.y1, y + 1);
+            }
+            function edit(i, color) {
+                if (st.px[i] === color) return;
+                if (!(i in st.change)) st.change[i] = [st.px[i], color]; else st.change[i][1] = color;
+                setPx(i, color);
+            }
+            function flush() { repaint(dirty.x0, dirty.y0, dirty.x1, dirty.y1); }
+            function clean() { dirty.x0 = st.w; dirty.y0 = st.h; dirty.x1 = 0; dirty.y1 = 0; }
+            function stamp(fx, fy, color) {
+                if (st.mode === "pixel") {
+                    const x0 = Math.floor(fx) - (st.pen >> 1), y0 = Math.floor(fy) - (st.pen >> 1);
+                    for (let y = Math.max(0, y0); y < Math.min(st.h, y0 + st.pen); y++) for (let x = Math.max(0, x0); x < Math.min(st.w, x0 + st.pen); x++) edit(y * st.w + x, color);
+                    return;
+                }
+                const n = st.size, cx = st.ox + Math.floor((fx - st.ox) / n) * n, cy = st.oy + Math.floor((fy - st.oy) / n) * n;
+                const tu = (fx - cx) / n, tv = (fy - cy) / n;
+                for (let y = Math.max(0, cy); y < Math.min(st.h, cy + n); y++) for (let x = Math.max(0, cx); x < Math.min(st.w, cx + n); x++) {
+                    if (triHit(st.mode, tu, tv, x - cx, y - cy, n)) edit(y * st.w + x, color);
+                }
+            }
+            function fill(x, y, color) {
+                const from = st.px[y * st.w + x], todo = [y * st.w + x];
+                if (from === color) return;
+                while (todo.length) {
+                    const i = todo.pop();
+                    if (st.px[i] !== from) continue;
+                    edit(i, color);
+                    const cx = i % st.w;
+                    if (cx > 0) todo.push(i - 1);
+                    if (cx < st.w - 1) todo.push(i + 1);
+                    if (i >= st.w) todo.push(i - st.w);
+                    if (i < st.w * (st.h - 1)) todo.push(i + st.w);
+                }
+            }
+            function stroke(phase, c, prev) {
+                if (!st.w) return;
+                if (st.tool === "pick") {
+                    if (phase === "down") { setColor(st.px[Math.floor(c[1]) * st.w + Math.floor(c[0])]); pickTool("brush"); }
+                    return;
+                }
+                if (phase === "up") {
+                    if (st.change && Object.keys(st.change).length) { st.undo.push(st.change); if (st.undo.length > 40) st.undo.shift(); st.redo = []; }
+                    st.change = null;
+                    return;
+                }
+                if (phase === "down") st.change = {};
+                if (!st.change) return;
+                clean();
+                const color = st.tool === "erase" ? 0 : st.color;
+                if (st.tool === "bucket") { if (phase === "down") fill(Math.floor(c[0]), Math.floor(c[1]), color); }
+                else {
+                    const steps = Math.max(1, Math.ceil(Math.hypot(c[0] - prev[0], c[1] - prev[1]) / (st.mode === "pixel" ? 0.5 : st.size / 4)));
+                    for (let k = phase === "down" ? steps : 1; k <= steps; k++) stamp(prev[0] + (c[0] - prev[0]) * k / steps, prev[1] + (c[1] - prev[1]) * k / steps, color);
+                }
+                flush();
+            }
+            function travel(from, to, side) {
+                if (!from.length) return;
+                const change = from.pop();
+                clean();
+                for (const i in change) setPx(Number(i), change[i][side]);
+                to.push(change);
+                flush();
+            }
+            const tools = {}, modes = {};
+            function values(map) { return Object.keys(map).map(function (k) { return map[k]; }); }
+            function pickTool(name) { st.tool = name; shell.select(values(tools), tools[name]); }
+            function pickMode(name) {
+                const redraw = (st.mode === "pixel") !== (name === "pixel");
+                st.mode = name; shell.select(values(modes), modes[name]);
+                if (redraw && st.w) all();
+            }
+            function hex(c) { return "#" + ("00000000" + (c >>> 0).toString(16)).slice(-8).toUpperCase(); }
+            function setColor(c) {
+                st.color = c | 0;
+                setEditableText(hexIn.view, hex(c));
+                box(current, st.color, 3, C.accent);
+            }
+            function gridText() { setText(status, st.w + "x" + st.h + "  cell " + st.size + "  offset " + st.ox + "," + st.oy); }
+            function setGrid(size, ox, oy) {
+                st.size = Math.max(2, Math.min(64, size));
+                st.ox = ((ox % st.size) + st.size) % st.size;
+                st.oy = ((oy % st.size) + st.size) % st.size;
+                all(); gridText();
+            }
+            function auto() {
+                const g = detectSpriteGrid(st.px, st.w, st.h);
+                setGrid(g.size, g.ox, g.oy);
+                if (g.weak) setText(status, st.w + "x" + st.h + "  no clear grid: using cell 12, adjust or use PIXEL");
+            }
+            function save() {
+                if (!st.w) return;
+                const name = String(textValue(nameIn.view) || "").replace(/[^A-Za-z0-9 _.-]/g, "").replace(/[.]png$/i, "").trim();
+                if (!name) { setText(status, "type a name first"); return; }
+                try {
+                    const dir = "${SPRITE_DIR}/corebound/editor";
+                    JFile.$new(dir).mkdirs();
+                    const out = FileOutputStream.$new(dir + "/" + name + ".png");
+                    const ok = st.bmp.compress(Java.use("android.graphics.Bitmap$CompressFormat").PNG.value, 100, out);
+                    out.close();
+                    setText(status, ok ? "saved " + dir + "/" + name + ".png" : "save failed");
+                } catch (e) { setText(status, "save failed: " + e); }
+            }
+            shell.viewControls(grid);
+            const file = shell.group("file (saved to Pictures/corebound/editor)", 1);
+            const nameIn = input("name", 1);
+            row(file.card).addView(nameIn.view, nameIn.lp);
+            file("SAVE PNG", save);
+            const draw = shell.group("draw", 2);
+            ["brush", "erase", "bucket", "pick"].forEach(function (n) { tools[n] = draw(n.toUpperCase(), function () { pickTool(n); }); });
+            const shape = shell.group("brush shape", 3);
+            ["full", "half", "quarter", "eighth", "pixel"].forEach(function (n) { modes[n] = shape(n.toUpperCase(), function () { pickMode(n); }); });
+            function setPen(v) { st.pen = Math.max(1, Math.min(16, v)); pickMode("pixel"); setText(status, "pixel brush " + st.pen + "x" + st.pen); }
+            const pen = shell.group("pixel brush size", 2);
+            pen("SIZE -", function () { setPen(st.pen - 1); });
+            pen("SIZE +", function () { setPen(st.pen + 1); });
+            const history = shell.group("history", 2);
+            history("UNDO", function () { travel(st.undo, st.redo, 0); });
+            history("REDO", function () { travel(st.redo, st.undo, 1); });
+            const colors = shell.group("colour", 1);
+            const current = label(" ", 14, C.text);
+            colors.card.addView(current, params(-1, dp(20)));
+            const hexIn = input("#AARRGGBB", 1);
+            row(colors.card).addView(hexIn.view, hexIn.lp);
+            colors("USE HEX", function () {
+                try { setColor(Color.parseColor(String(textValue(hexIn.view)).trim())); } catch (e) { setText(status, "bad colour, use #RRGGBB or #AARRGGBB"); }
+            });
+            const palette = shell.group("sprite palette", 1);
+            let swatches = LinearLayout.$new(context);
+            swatches.setOrientation(LinearLayout.VERTICAL.value);
+            palette.card.addView(swatches, params(-1, -2));
+            function buildPalette() {
+                const count = new Map();
+                for (let i = 0; i < st.px.length; i++) if (st.px[i] >>> 24) count.set(st.px[i], (count.get(st.px[i]) || 0) + 1);
+                const top = Array.from(count.keys()).sort(function (a, b) { return count.get(b) - count.get(a); }).slice(0, 24);
+                swatches.removeAllViews();
+                let bar = null;
+                top.forEach(function (c, i) {
+                    if (i % 4 === 0) bar = row(swatches);
+                    const b = shell.button(bar, " ", function () { setColor(c); });
+                    box(b, c, 3, C.border);
+                });
+                if (top.length) setColor(top[0]);
+            }
+            const align = shell.group("grid alignment", 2);
+            align("AUTO", auto);
+            align("CELL 12", function () { setGrid(12, 0, 0); });
+            align("LINES", function () { st.lines = (st.lines + 1) % 3; all(); });
+            align("CELL -", function () { setGrid(st.size - 1, st.ox, st.oy); });
+            align("CELL +", function () { setGrid(st.size + 1, st.ox, st.oy); });
+            align("X -", function () { setGrid(st.size, st.ox - 1, st.oy); });
+            align("X +", function () { setGrid(st.size, st.ox + 1, st.oy); });
+            align("Y -", function () { setGrid(st.size, st.ox, st.oy - 1); });
+            align("Y +", function () { setGrid(st.size, st.ox, st.oy + 1); });
+            function load(bitmap) {
+                const w = Number(bitmap.getWidth()), h = Number(bitmap.getHeight());
+                if (w > 1024 || h > 1024) { setText(status, "too large to edit: " + w + "x" + h + " (max 1024)"); return; }
+                st.bmp = bitmap.copy(BitmapConfig.ARGB_8888.value, true);
+                st.w = w; st.h = h; st.undo = []; st.redo = []; st.change = null;
+                const arr = Java.array("int", new Array(w * h).fill(0));
+                st.bmp.getPixels(arr, 0, w, 0, 0, w, h);
+                st.px = new Int32Array(w * h);
+                for (let i = 0; i < w * h; i++) st.px[i] = arr[i];
+                grid.setSize(w, h, Math.max(2, Math.min(8, Math.floor(2048 / Math.max(w, h)))));
+                buildPalette();
+                auto();
+                setTimeout(function () { Java.scheduleOnMainThread(grid.fit); }, 150);
+            }
+            pickTool("brush");
+            pickMode("half");
+            return { shell: shell, load: load, state: st };
+        }
+        editImage = function (bitmap) {
+            try {
+                if (!spEd) spEd = buildSpriteEditor();
+                spEd.shell.show();
+                spEd.load(bitmap);
+            } catch (e) {
+                console.log("[sprite editor] open failed: " + e);
+                showResult("sprite editor FAILED", String(e));
+            }
+        };
+        let worldData = null, worldWindow = null;
+        const worldShow = {};
+        const worldNames = RM_TILES.concat(RM_MARKS).map(function (d) { return d[0]; }).concat(["movers", "decor", "enemies"]);
+        worldNames.forEach(function (name) { worldShow[name] = name !== "decor" && name !== "enemies"; });
+        const dotShow = { player: true, "enemy dots": true };
+        let dotTicking = false;
+        function dotLayer(frame) {
+            const FrameParams = Java.use("android.widget.FrameLayout$LayoutParams"), Gradient = Java.use("android.graphics.drawable.GradientDrawable");
+            const player = [], enemies = [];
+            function set(views, points, fill, size) {
+                while (views.length < points.length) {
+                    const dot = View.$new(context), round = Gradient.$new();
+                    round.setShape(1); round.setColor(Color.parseColor(fill)); round.setStroke(dp(1), Color.parseColor("#FF000000"));
+                    dot.setBackground(round);
+                    frame.addView(dot, FrameParams.$new(dp(size), dp(size)));
+                    views.push(dot);
+                }
+                views.forEach(function (dot, i) {
+                    if (i >= points.length) { dot.setVisibility(8); return; }
+                    dot.setTranslationX(points[i][0] - dp(size) / 2);
+                    dot.setTranslationY(points[i][1] - dp(size) / 2);
+                    dot.setVisibility(0);
+                });
+            }
+            return function (cells, toPx, size) {
+                set(enemies, cells.enemies.map(toPx), "#FFFF3030", size - 2);
+                set(player, cells.player.map(toPx), "#FF00FFFF", size);
+            };
+        }
+        let previewDots = null;
+        const viewerOpen = function () { return !!(worldWindow && worldWindow.shell.popup && worldWindow.shell.popup.isShowing()); };
+        function mapCells(now) {
+            const d = worldData;
+            const cells = function (list) {
+                return list.map(function (p) { return [p.x - d.minX, d.h - (p.y - d.minY)]; })
+                    .filter(function (c) { return c[0] >= 0 && c[1] >= 0 && c[0] <= d.w && c[1] <= d.h; });
+            };
+            return { player: dotShow.player && now.player ? cells([now.player]) : [], enemies: dotShow["enemy dots"] ? cells(now.enemies) : [] };
+        }
+        function tickDots() {
+            let wait = 600;
+            try {
+                const open = viewerOpen(), preview = wgWorldPreview.isShown();
+                if (worldData && (open || preview)) {
+                    const wanted = dotShow.player || dotShow["enemy dots"];
+                    const cells = mapCells(wanted ? rpc.exports.getMapDots(dotShow["enemy dots"]) : { player: null, enemies: [] });
+                    if (wanted) wait = 150;
+                    if (open) worldWindow.place(cells);
+                    if (preview) {
+                        const left = wgWorldPreview.getPaddingLeft(), top = wgWorldPreview.getPaddingTop();
+                        const w = wgWorldPreview.getWidth() - 2 * left, h = wgWorldPreview.getHeight() - 2 * top;
+                        const k = Math.min(w / worldData.w, h / worldData.h);
+                        if (!previewDots) previewDots = dotLayer(wgWorldFrame);
+                        previewDots(cells, function (c) { return [left + (w - worldData.w * k) / 2 + c[0] * k, top + (h - worldData.h * k) / 2 + c[1] * k]; }, 7);
+                    }
+                }
+            } catch (e) { console.log("[world grid] dots: " + e); wait = 3000; }
+            setTimeout(function () { Java.scheduleOnMainThread(tickDots); }, wait);
+        }
+        function followDots() { if (!dotTicking) { dotTicking = true; tickDots(); } }
+        function buildWorldGrid(then) {
+            showResult("world map", "reading the level, this takes a few seconds...");
+            setTimeout(function () {
+                Java.scheduleOnMainThread(function () {
+                    const data = rpc.exports.getWorldGrid(worldShow.decor);
+                    if (!data || !data.ok) { showResult("world map", (data && data.error) || "failed"); return; }
+                    worldData = data;
+                    paintPreview(wgWorldPreview, data);
+                    followDots();
+                    showResult("world map", data.world + " " + data.w + "x" + data.h + ", " + data.rooms + " rooms, " + data.saved + " new room dumps" + (data.failed ? ", " + data.failed + " failed" : ""));
+                    if (then) then();
+                });
+            }, 100);
+        }
+        function buildWorldViewer() {
+            const shell = editorShell(), grid = makeGridCanvas({});
+            function draw() {
+                grid.setSize(worldData.w, worldData.h);
+                paintLevel(grid.rect, worldData, grid.scale, function (name) { return worldShow[name]; });
+                grid.view.invalidate();
+                setText(shell.status, worldData.world + "  " + worldData.w + "x" + worldData.h + "  " + worldData.rooms + " rooms");
+            }
+            shell.viewControls(grid, true);
+            const frame = Java.use("android.widget.FrameLayout").$new(context);
+            shell.left.removeView(grid.view);
+            frame.addView(grid.view, Java.use("android.widget.FrameLayout$LayoutParams").$new(-1, -1));
+            shell.left.addView(frame, margins(params(-1, 0, 1), 0, 3, 0, 0));
+            const layer = dotLayer(frame);
+            let cells = { player: [], enemies: [] };
+            function place(next) {
+                if (next) cells = next;
+                layer(cells, function (c) { return grid.toView(c[0] - 0.5, c[1] - 0.5); }, 10);
+            }
+            grid.onPlace = function () { place(); };
+            const add = shell.group("show (lit = drawn)", 2);
+            worldNames.forEach(function (name) {
+                const paint = function (b) {
+                    box(b, worldShow[name] ? C.accentDark : C.section, 3, worldShow[name] ? C.accent : C.border);
+                    b.setTextColor(worldShow[name] ? C.text : C.muted);
+                };
+                const button = add(name, function (b) {
+                    worldShow[name] = !worldShow[name];
+                    paint(b);
+                    if (name === "decor" && worldShow.decor && !worldData.decor) buildWorldGrid(draw); else draw();
+                });
+                paint(button);
+                if (name === "enemies") setText(button, "enemy spawns");
+            });
+            Object.keys(dotShow).forEach(function (name) {
+                const paint = function (b) {
+                    box(b, dotShow[name] ? C.accentDark : C.section, 3, dotShow[name] ? C.accent : C.border);
+                    b.setTextColor(dotShow[name] ? C.text : C.muted);
+                };
+                const button = add(name === "player" ? "player dot" : name, function (b) { dotShow[name] = !dotShow[name]; paint(b); });
+                paint(button);
+            });
+            return { shell: shell, grid: grid, draw: draw, place: place };
+        }
+        function openWorldViewer() {
+            const stamp = rpc.exports.getWorldGridStamp();
+            if (!worldData || (stamp !== null && stamp !== worldData.stamp && rpc.exports.getWorldAuto())) { buildWorldGrid(openWorldViewer); return; }
+            try {
+                if (!worldWindow) worldWindow = buildWorldViewer();
+                worldWindow.shell.show();
+                worldWindow.draw();
+                followDots();
+                setTimeout(function () { Java.scheduleOnMainThread(worldWindow.grid.fit); }, 150);
+            } catch (e) {
+                console.log("[world viewer] open failed: " + e);
+                showResult("world viewer FAILED", String(e));
+            }
+        }
+        (globalThis.__coreboundSandboxViews || []).forEach(removeFloatView);
+        globalThis.__coreboundSandboxViews = [];
+        const sandboxGen = globalThis.__coreboundSandboxGen = Date.now();
+        let sandboxPad = null;
+        let uiHidden = false, applyHideUi = function () {};
+        function buildSandboxPad() {
+            const dm = dmInfo(context.getResources().getDisplayMetrics());
+            const content = Java.cast(panel.getParent(), ViewGroup);
+            function place(view, x, y, w, h, index) {
+                const lp = FrameLayoutParams.$new(w, h, 51);
+                lp.setMargins(x, y, 0, 0);
+                content.addView(view, index, lp);
+                globalThis.__coreboundSandboxViews.push(view);
+                return lp;
+            }
+            const layer = View.$new(context);
+            const top = Math.floor(dm.h * 0.18);
+            place(layer, Math.floor(dm.w * 0.5), top, Math.ceil(dm.w * 0.5), dm.h - top, 1);
+            let freecam = false, breaking = false, grab = null, tap = null;
+            function gesture(ev) {
+                const x = ev.getX(0), y = ev.getY(0);
+                if (ev.getPointerCount() < 2) return { n: 1, x: x, y: y, d: 0 };
+                const x1 = ev.getX(1), y1 = ev.getY(1);
+                return { n: 2, x: (x + x1) / 2, y: (y + y1) / 2, d: Math.hypot(x1 - x, y1 - y) };
+            }
+            onDrag(layer, function (v, ev) {
+                const a = ev.getActionMasked();
+                if (a === 0) tap = { x: ev.getRawX(), y: ev.getRawY() };
+                else if (a === 5 || (tap && a === 2 && Math.hypot(ev.getRawX() - tap.x, ev.getRawY() - tap.y) > dp(14))) tap = null;
+                else if (a === 1 && tap && breaking) { rpc.exports.sandboxBreak(tap.x, tap.y, dm.w, dm.h); tap = null; }
+                if (!freecam || (a !== 2 && a !== 0 && a !== 5)) { grab = null; return; }
+                const g = gesture(ev);
+                if (a === 2 && grab && g.n === grab.n) rpc.exports.dragFreecam((g.x - grab.x) / dm.h, (g.y - grab.y) / dm.h, g.n === 2 && grab.d > 0 ? g.d / grab.d : 1);
+                grab = g;
+            });
+            const size = dp(62);
+            const arrows = [["▲", 1, 0.48], ["▼", -1, 0.70]].map(function (def) {
+                const button = label(def[0], 22, C.text);
+                button.setGravity(17);
+                box(button, C.section, 3, C.border);
+                place(button, Math.floor(dm.w * 0.86), Math.floor(dm.h * def[2]), size, size, 2);
+                onDrag(button, function (v, ev) {
+                    const a = ev.getActionMasked();
+                    if (a === 0) rpc.exports.setFlyInput(def[1]);
+                    else if (a === 1 || a === 3) rpc.exports.setFlyInput(0);
+                });
+                return button;
+            });
+            let shown = "";
+            return function (state) {
+                const key = state.fly + " " + state.freecam + " " + state.breakTap;
+                if (!state.fly) rpc.exports.setFlyInput(0);
+                if (key === shown) return;
+                shown = key;
+                freecam = state.freecam;
+                breaking = state.breakTap;
+                const left = state.breakTap ? 0 : Math.floor(dm.w * (state.freecam ? 0.3 : 0.5));
+                const bottom = state.breakTap ? Math.floor(dm.h * 0.62) : dm.h;
+                const lp = FrameLayoutParams.$new(dm.w - left, bottom - top, 51);
+                lp.setMargins(left, top, 0, 0);
+                layer.setLayoutParams(lp);
+                layer.setVisibility(state.fly || state.freecam || state.breakTap ? 0 : 8);
+                arrows.forEach(function (b) { b.setVisibility(state.fly ? 0 : 8); });
+            };
+        }
+        function watchSandboxControls() {
+            if (globalThis.__coreboundSandboxGen !== sandboxGen) return;
+            try {
+                const state = rpc.exports.getSandboxControls();
+                if (!sandboxPad && (state.fly || state.freecam || state.breakTap)) sandboxPad = buildSandboxPad();
+                if (sandboxPad) sandboxPad(state);
+                applyHideUi(state.hideUi);
+            } catch (e) { console.log("[sandbox] controls: " + e); }
+            setTimeout(function () { Java.scheduleOnMainThread(watchSandboxControls); }, 400);
+        }
+        setTimeout(function () { Java.scheduleOnMainThread(watchSandboxControls); }, 1000);
             buildStage = stg("register minimize listener");
             const GUS_ROWS = ["......K..", ".....KWK.", ".....KWOK", ".K...KWK.", "KWKKKWWK.", "KWWWWWCK.", ".KCCCCCK.", "..KKKKK..", ".....O...", ".....OO.."];
             const BUBBLE_SIZE = dp(54);
@@ -5570,14 +7056,26 @@ Java.perform(function () {
                 loadUiStore().bubble = { x: bubbleState.x / b.w, y: bubbleState.y / b.h };
                 saveUiFoldState();
             }
+            function placeBubble(p) {
+                const at = uiHidden ? { x: floatBounds().w - BUBBLE_SIZE, y: 0 } : p;
+                bubbleState.lp.setMargins(at.x, at.y, 0, 0);
+                bubbleState.view.setLayoutParams(bubbleState.lp);
+                bubbleState.view.setAlpha(uiHidden ? 0.0 : 1.0);
+                bubbleState.view.setVisibility(View.VISIBLE.value);
+            }
+            applyHideUi = function (hidden) {
+                if (hidden === uiHidden) return;
+                uiHidden = hidden;
+                setFloatsHidden(hidden);
+                if (hidden) setMinimized(true);
+                else if (panel.getVisibility() !== View.VISIBLE.value) placeBubble(bubbleState);
+            };
             function setMinimized(min) {
                 if (min) {
                     if (!bubbleState.view) makeBubble();
                     const b = floatBounds(), p = bubbleClamp(bubbleState.x, bubbleState.y);
                     bubbleState.x = p.x; bubbleState.y = p.y;
-                    bubbleState.lp.setMargins(p.x, p.y, 0, 0);
-                    bubbleState.view.setLayoutParams(bubbleState.lp);
-                    bubbleState.view.setVisibility(View.VISIBLE.value);
+                    placeBubble(p);
                     panel.setVisibility(View.GONE.value);
                 } else {
                     if (bubbleState.view) bubbleState.view.setVisibility(View.GONE.value);
@@ -5617,7 +7115,7 @@ Java.perform(function () {
                                 if (act === 2) {
                                     const dx = rx - bubbleState.downX, dy = ry - bubbleState.downY;
                                     if (!bubbleState.moved && Math.abs(dx) + Math.abs(dy) > dp(8)) bubbleState.moved = true;
-                                    if (bubbleState.moved) {
+                                    if (bubbleState.moved && !uiHidden) {
                                         const p = bubbleClamp(bubbleState.startX + dx, bubbleState.startY + dy);
                                         bubbleState.x = p.x; bubbleState.y = p.y;
                                         bubbleState.lp.setMargins(p.x, p.y, 0, 0);
@@ -5625,7 +7123,7 @@ Java.perform(function () {
                                     }
                                     return true;
                                 }
-                                if (act === 1) { if (bubbleState.moved) saveBubble(); else setMinimized(false); return true; }
+                                if (act === 1) { if (uiHidden) { if (!bubbleState.moved) setMinimized(false); } else if (bubbleState.moved) saveBubble(); else setMinimized(false); return true; }
                                 return true;
                             } catch (e) { console.log("[menu] bubble touch failed: " + e); return false; }
                         }
@@ -5656,7 +7154,7 @@ Java.perform(function () {
                                 Java.cast(panel.getParent(), ViewGroup).removeView(panel);
                             }
                             removeBubble();
-                            closeWorldEditor();
+                            try { if (globalThis.__coreboundWgWindow) globalThis.__coreboundWgWindow.dismiss(); } catch (e) {}
                             closeMedia();
                             globalThis.__coreboundMenu = null;
                         } catch (e) { console.log("[menu] close failed: " + e); }
@@ -5853,7 +7351,7 @@ async function saveProfile(name) {
     fs.writeFileSync(profilePath(name), header + lines.join("\n") + (lines.length ? "\n" : ""));
     console.log(`[+] Saved profile "${name}" to ${profilePath(name)} (${lines.length} command${lines.length === 1 ? "" : "s"}).`);
     if (!lines.length) {
-        console.log(`[!] Nothing has been applied yet this session - the file has no commands. Apply some changes first, or hand-edit the file.`);
+        console.log(`[!] No changes applied this session. Saved file contains 0 commands.`);
     }
 }
 
@@ -5866,7 +7364,7 @@ async function loadProfile(name) {
     }
     const raw = fs.readFileSync(file, "utf8");
     const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
-    console.log(`[*] Loading profile "${name}" (${lines.length} command${lines.length === 1 ? "" : "s"})...`);
+    console.log(`[*] Loading profile "${name}" (commands: ${lines.length})`);
     let failed = 0;
     for (let i = 0; i < lines.length; i++) {
         const cmdLine = lines[i];
@@ -5874,20 +7372,20 @@ async function loadProfile(name) {
         const failedBefore = rpcFailures;
         try {
             await handle(cmdLine);
-            if (rpcFailures > failedBefore) { failed++; console.log(`[-] line ${i + 1} ("${cmdLine}") returned an error, see above`); }
+            if (rpcFailures > failedBefore) { failed++; console.log(`[-] line ${i + 1} ("${cmdLine}") returned an error`); }
         } catch (err) {
             failed++;
             console.log(`[-] line ${i + 1} ("${cmdLine}") failed: ${err.message}`);
         }
         await sleep(PROFILE_STEP_DELAY_MS);
     }
-    console.log(`[+] Finished loading "${name}"${failed ? ` - ${failed} line(s) failed, see above` : ""}.`);
+    console.log(`[+] Profile loaded: "${name}"${failed ? ` - ${failed} line(s) failed, see above` : ""}.`);
 }
 
 function listProfiles() {
     const names = listProfileNames();
     if (names.length === 0) {
-        console.log("[*] No saved profiles yet. Use: save <name>");
+        console.log("[*] No saved profiles. Command: save <name>");
         return;
     }
     console.log("[*] Saved profiles:");
@@ -5919,8 +7417,8 @@ async function importSpriteIcon(category, nameOrId, slot, pngPath) {
         return { ok: false, error: `couldn't read "${pngPath}": ${err.message}` };
     }
     if (bytes.length < 8 || bytes.readUInt32BE(0) !== 0x89504e47) {
-        console.log(`[-] "${pngPath}" doesn't look like a PNG (bad file signature).`);
-        return { ok: false, error: `"${pngPath}" doesn't look like a PNG (bad file signature)` };
+        console.log(`[-] "${pngPath}" invalid PNG signature.`);
+        return { ok: false, error: `"${pngPath}" invalid PNG signature` };
     }
     const sizeKb = (bytes.length / 1024).toFixed(1);
     if (bytes.length > SPRITE_IMPORT_MAX_BYTES) {
@@ -5977,6 +7475,7 @@ function parseSpritePath(pathStr) {
         const slot = parts.slice(2).join("/");
         return { ok: true, category: "itempart", target: target, slot: slot };
     }
+    if (head === "game") return { ok: true, category: "ui", target: "Game/" + parts.slice(1).join("/"), slot: "" };
     if (head === "assets") {
         const sub = (parts[1] || "").toLowerCase();
         if (sub === "textures") return { ok: true, category: "ui", target: "Textures/" + parts.slice(2).join("/"), slot: "" };
@@ -6005,8 +7504,8 @@ function parseSpritePath(pathStr) {
 }
 
 async function exportSpriteIcon(category, nameOrId, slot, outArg) {
-    console.log(`[*] Exporting ${category === "ui" ? nameOrId : `${category} "${nameOrId}" (${slot})`} - EXPERIMENTAL, texture readback may fail, see help...`);
-    console.log("[!] using the reverse-engineered GPU readback fallback - every sprite tested in this build reports isReadable=false, so this is the only path that works. A wrong guess here is a native call, not a catchable script error; the game may need a relaunch if this goes wrong. See help for what this is.");
+    console.log(`[*] Exporting ${category === "ui" ? nameOrId : `${category} "${nameOrId}" (${slot})`}; experimental texture readback, see help...`);
+    console.log("[!] GPU readback fallback in use (isReadable=false). Native call: failure is not catchable and may require a game relaunch. See help.");
     try {
         const call = category === "ui"
             ? `rpc.exports.exportUiIcon(${JSON.stringify(nameOrId)})`
@@ -6090,13 +7589,13 @@ async function atlasImportFile(category, slot, pngPath, force, matchOpts) {
     const p = expandUserPath(String(pngPath));
     try { bytes = readUserFile(p); }
     catch (err) { return { ok: false, error: `couldn't read "${p}": ${err.message}` }; }
-    if (bytes.length < 8 || bytes.readUInt32BE(0) !== 0x89504e47) return { ok: false, error: `"${p}" doesn't look like a PNG (bad file signature)` };
+    if (bytes.length < 8 || bytes.readUInt32BE(0) !== 0x89504e47) return { ok: false, error: `"${p}" invalid PNG signature` };
     if (bytes.length > ATLAS_IMPORT_MAX_BYTES) return { ok: false, error: `"${p}" is ${(bytes.length / 1048576).toFixed(1)} MB - atlas imports are capped at ${ATLAS_IMPORT_MAX_BYTES / 1048576} MB` };
     let layoutJson = null;
     for (const cand of [p.replace(/\.guide\.png$/i, ".json"), p.replace(/\.png$/i, ".json")]) {
         try { const t = readUserFile(cand).toString("utf8"); const j = JSON.parse(t); if (j && Array.isArray(j.cells)) { layoutJson = t; console.log(`[atlas] using cell map ${cand}`); break; } } catch (err) {}
     }
-    if (!layoutJson) console.log("[atlas] no atlas.json next to the PNG - using the layout from the last export this session / the live sprites");
+    if (!layoutJson) console.log("[atlas] atlas.json not found. Layout source: last session export or live sprites.");
     const r = await callRpc(`rpc.exports.importSpriteAtlas(${JSON.stringify(category)}, ${JSON.stringify(slot)}, ${JSON.stringify(bytes.toString("base64"))}, ${force ? "true" : "false"}, ${JSON.stringify(layoutJson)}, ${JSON.stringify(matchOpts ? JSON.stringify(matchOpts) : null)})`, ATLAS_RPC_TIMEOUT_MS);
     if (!r || !r.ok) return { ok: false, error: (r && r.error) || "unknown error" };
     const shown = r.replaced.slice(0, 20).join(", ") + (r.replaced.length > 20 ? `, ... (+${r.replaced.length - 20})` : "");
@@ -6105,8 +7604,8 @@ async function atlasImportFile(category, slot, pngPath, force, matchOpts) {
     for (const f of r.failed.slice(0, 5)) text += `\n failed ${f.key}: ${f.error}`;
     for (const b of (r.bridged || [])) text += `\n bridged: ${b.host} + ${b.pieces.join(" + ")} -> ${b.w}x${b.h}`;
     for (const n of (r.bridgeNotes || []).slice(0, 5)) text += `\n bridge note: ${n}`;
-    if (r.dry) text = `DRY RUN (nothing written) - ${category} ${r.slot}\n ` + (r.matchReport || []).join("\n ") + "\n run again without dry=1 to apply";
-    if (r.notInLayout && !r.dry) text += `\n ${r.notInLayout} sprite(s) not in the layout were skipped (re-export to include them)`;
+    if (r.dry) text = `DRY RUN (nothing written) - ${category} ${r.slot}\n ` + (r.matchReport || []).join("\n ") + "\n apply: omit dry=1";
+    if (r.notInLayout && !r.dry) text += `\n ${r.notInLayout} sprite(s) skipped: not in layout (re-export required)`;
     if (r.tagsPainted) text += `\n ${r.tagsPainted} outline tag(s) painted over or missing (cells were still placed from the layout; leave each outline's top-right corner pixel alone)`;
     if (category === "auto" && r.targets) text += `\n targets read from the PNG: ${r.targets}`;
     return { ok: true, text, result: r };
@@ -6132,13 +7631,13 @@ async function handleAtlasCommand(rest) {
             const r = await atlasLayoutInfo(category, slot);
             console.log(r.ok ? "[+] " + r.text : "[-] atlas layout failed: " + r.error);
         } else if (sub === "export") {
-            console.log(`[*] Exporting atlas (${slot}) - reading every sprite, this can take a while...`);
+            console.log(`[*] Exporting atlas (${slot}) - reading all sprites`);
             const r = await atlasExportFiles(category, slot, args.path || null);
             if (r.ok) { console.log("[+] " + r.text); openFileInDefaultViewer(r.base + ".guide.png"); }
             else console.log("[-] atlas export failed: " + r.error);
         } else {
             if (!args.path) { console.log("[-] usage: sprite atlas import " + slot + " path=<atlas.png> [force=1]"); return; }
-            console.log(`[*] Importing atlas onto ${slot || "(targets read from the PNG)"}...`);
+            console.log(`[*] Importing atlas onto ${slot || "(targets from PNG)"}...`);
             const flag = (v) => !!v && v !== "0" && String(v).toLowerCase() !== "false";
             const matchOpts = { match: args.match ? String(args.match) : undefined, remap: args.remap ? String(args.remap) : undefined, dry: flag(args.dry), fit: flag(args.fit) };
             const r = await atlasImportFile(category, slot, String(args.path), flag(args.force), matchOpts);
@@ -6186,14 +7685,14 @@ async function applySavedOverrides() {
                 delete saved[role];
                 pruned = true;
             } else {
-                console.log(`[*] ${role} hook already active (${cur.className}.${cur.methodName}); saved override matches, nothing to re-apply`);
+                console.log(`[*] ${role} hook active (${cur.className}.${cur.methodName}); saved override matches. No action.`);
             }
             roles.splice(roles.indexOf(role), 1);
         }
     }
     if (pruned) { try { fs.writeFileSync(OVERRIDES_FILE, JSON.stringify(saved, null, 2)); } catch (e) {} }
     if (roles.length === 0) return;
-    console.log(`[*] Re-applying ${roles.length} saved override(s) from ${OVERRIDES_FILE}...`);
+    console.log(`[*] Re-applying ${roles.length} saved override(s) from ${OVERRIDES_FILE}`);
     for (const role of roles) {
         const override = { ...saved[role] };
         if (role === "item" && override.methodName === "cce") {
@@ -6251,7 +7750,7 @@ async function handleUiFontImportRequest(req) {
     if (bytes.length > FONT_IMPORT_MAX_BYTES) { reflectToUi("font import", `"${fontPath}" is ${(bytes.length / 1048576).toFixed(1)} MB - keep fonts under ${FONT_IMPORT_MAX_BYTES / 1048576} MB`); return; }
     const sig = bytes.length >= 4 ? bytes.readUInt32BE(0) : 0;
     if (![0x00010000, 0x4f54544f, 0x74727565, 0x74746366].includes(sig)) { reflectToUi("font import", `"${fontPath}" doesn't look like a TTF/OTF/TTC font (bad file signature)`); return; }
-    console.log(`[*] Importing ${(bytes.length / 1024).toFixed(0)} KB font onto ${target}...`);
+    console.log(`[*] Importing ${(bytes.length / 1024).toFixed(0)} KB font onto ${target}`);
     const opts = { size: req.size || undefined, atlas: req.atlas || undefined, name: path.basename(fontPath) };
     const result = await callRpc(`rpc.exports.importFont(${JSON.stringify(target)}, ${JSON.stringify(bytes.toString("base64"))}, ${JSON.stringify(opts)})`, 70000);
     if (result && result.ok) reflectToUi("font import", `${result.font}: ${result.applied.join("; ")}`);
@@ -6271,7 +7770,7 @@ async function handleUiAudioRequest(req) {
         catch (err) { reflectToUi(label, `couldn't read "${wavPath}": ${err.message}`); return; }
         if (bytes.length < 44 || bytes.toString("latin1", 0, 4) !== "RIFF") { reflectToUi(label, `"${wavPath}" doesn't look like a WAV file (no RIFF header)`); return; }
         if (bytes.length > AUDIO_IMPORT_MAX_BYTES) { reflectToUi(label, `"${wavPath}" is ${(bytes.length / 1048576).toFixed(1)} MB - keep WAV imports under ${AUDIO_IMPORT_MAX_BYTES / 1048576} MB`); return; }
-        console.log(`[*] Importing ${(bytes.length / 1048576).toFixed(1)} MB WAV onto ${target}...`);
+        console.log(`[*] Importing ${(bytes.length / 1048576).toFixed(1)} MB WAV onto ${target}`);
         const result = await callRpc(`rpc.exports.audioImport(${JSON.stringify(target)}, ${JSON.stringify(bytes.toString("base64"))})`, 120000);
         console.log(`[audio] import result: ${JSON.stringify(result)}`);
         reflectToUi(label, JSON.stringify(result, null, 2));
@@ -6453,16 +7952,16 @@ function artCommand(arg) {
     try {
         const updated = artUpdated();
         console.log(`[art] ${ART_PKG}: ${updated ? "UPDATED (this breaks the menu UI)" : "factory version (ok)"}`);
-        if (arg !== "fix") { if (updated) console.log("[art] type 'art fix' to remove the update, then reboot."); return; }
+        if (arg !== "fix") { if (updated) console.log("[art] remedy: command art fix, then reboot."); return; }
         if (!updated) return;
-        console.log("[art] " + (suRun(`pm uninstall ${ART_PKG}`) || "done") + " - reboot to finish (it may need a second reboot).");
+        console.log("[art] " + (suRun(`pm uninstall ${ART_PKG}`) || "done") + " ; reboot required (a second reboot may be required).");
     } catch (err) {
-        console.log("[-] art failed (is su granted?): " + (err.stderr || err.message).toString().trim());
+        console.log("[-] art failed (verify su permission): " + (err.stderr || err.message).toString().trim());
     }
 }
 function handleConfigureResult(result) {
     if (result.ok) {
-        console.log(`[+] configure ${result.role}: now hooked at ${result.className}.${result.methodName}`);
+        console.log(`[+] configure ${result.role}: hooked at ${result.className}.${result.methodName}`);
         saveOverride(result.role, { className: result.className, methodName: result.methodName });
     } else {
         console.log(`[-] configure ${result.role} FAILED: ${result.error}`);
@@ -6559,7 +8058,7 @@ const HELP_TEXT = `
    sandbox status                            Show sandbox state
    sandbox ai on|off                         Toggle enemy AI
    sandbox autokill on|off                   Auto-kill naturally spawned enemies
-   sandbox spawn <name|id:x> [rarity=N]        rarity = the rarity you WANT (0-7), any world/boost; blank = what the game would spawn here
+   sandbox spawn <name|id:x> [rarity=N]        rarity = the rarity you WANT (0-7), any world/boost; blank = the enemy's own tier
    sandbox visual on|off                     (default on) boost visuals follow the boost argument: spawns send boost=wanted rarity, offset 0
    sandbox diag on|off                       Log health/color/material of every spawn (natural vs sandbox) to debug swap visuals
                  [hp=N] [cdmg=N] [scale=N]   Spawn a custom enemy
@@ -6854,7 +8353,7 @@ async function handle(line) {
                     const base = crateCliScalar(rest[2]);
                     const per = crateCliScalar(rest[3]);
                     if (base === null && per === null) {
-                        console.log("[-] usage: crate times <idx|all> <baseTime|-> <timePerBoostLevel|->   (crateOpeningTimes; index meaning unverified - see crate state)");
+                        console.log("[-] usage: crate times <idx|all> <baseTime|-> <timePerBoostLevel|->   (crateOpeningTimes; index meaning unverified; see crate state)");
                     } else {
                         await runLoggedRpc("crate times " + idx + " " + (rest[2] || "-") + " " + (rest[3] || "-"), `rpc.exports.setCrateOpeningTime(${JSON.stringify(idx)}, ${JSON.stringify(base)}, ${JSON.stringify(per)})`, "crate.times|" + idx);
                     }
@@ -6902,7 +8401,7 @@ async function handle(line) {
                 } else if (sub === "roll") {
                     const cfg = { world: crateCliDash(rest[1]), boost: crateCliDash(rest[2]), n: crateCliScalar(rest[3]), c: crateCliScalar(rest[4]) === true, d: crateCliScalar(rest[5]) === true };
                     if (cfg.boost === null) {
-                        console.log("[-] usage: crate roll <world|-> <boost 0-7|all> [n<=10] [c true|false] [d true|false]   (calls can() and reads the result; stores nothing)");
+                        console.log("[-] usage: crate roll <world|-> <boost 0-7|all> [n<=10] [c true|false] [d true|false]   (calls can(), read-only)");
                     } else {
                         await runLoggedRpc("crate roll " + rest.slice(1).join(" "), `rpc.exports.rollCrates(${JSON.stringify(cfg)})`, "crate.roll", { skipLog: true, timeoutMs: 60000 });
                     }
@@ -6916,7 +8415,7 @@ async function handle(line) {
                 } else if (sub === "gilded") {
                     const op = (rest[1] || "show").toLowerCase();
                     if (op !== "show" && op !== "apply") {
-                        console.log("[-] usage: crate gilded show | crate gilded apply   (needs crate loot clone for every world + crate grow all 8 first)");
+                        console.log("[-] usage: crate gilded show | crate gilded apply   (prerequisites: crate loot clone for every world; crate grow all 8)");
                     } else {
                         await runLoggedRpc("crate gilded " + op, `rpc.exports.suggestGildedCrate(${op === "apply"})`, "crate.gilded", { skipLog: op === "show", timeoutMs: 30000 });
                     }
@@ -7066,13 +8565,19 @@ async function handle(line) {
                 }
                 const args = parseArgs(rest);
                 await runLoggedRpc(line.trim(), `rpc.exports.setEnemy(${JSON.stringify({
-                    enemyName: args._.join(" ") || null,
+                    enemyName: args._.filter((t) => t !== "broken" && t !== "sameteam" && t !== "boosted").join(" ") || null,
                     targetRarity: numOrNull(args.rarity),
                     duplicateCount: numOrNull(args.dupes) || 0,
                     health: numOrNull(args.hp),
                     contactDamage: numOrNull(args.cdmg),
                     damageScale: numOrNull(args.scale),
                     forceBroken: "broken" in args || args._.includes("broken"),
+                    knockbackResistance: numOrNull(args.knockres),
+                    bulletSpeed: numOrNull(args.bspeed),
+                    size: numOrNull(args.size),
+                    targetRange: numOrNull(args.range),
+                    boosted: "boosted" in args || args._.includes("boosted"),
+                    extra: args.fields ? String(args.fields) : null,
                     team: numOrNull(args.team),
                     targetsSameTeam: "sameteam" in args || args._.includes("sameteam") ? true : null
                 })})`, "enemy");
@@ -7127,7 +8632,7 @@ async function handle(line) {
                         name: bArgs._.join(" ") || null, team: numOrNull(bArgs.team), damage: numOrNull(bArgs.damage), speed: numOrNull(bArgs.speed),
                         range: numOrNull(bArgs.range), angle: numOrNull(bArgs.angle), follow: "aim" in bArgs ? onOffArg(bArgs.aim) : true,
                         gravity: numOrNull(bArgs.gravity), collision: "collide" in bArgs ? onOffArg(bArgs.collide) : true, orbits: "orbit" in bArgs ? onOffArg(bArgs.orbit) : false, ai: "ai" in bArgs ? onOffArg(bArgs.ai) : true,
-                        offset: bArgs.offset === undefined ? null : String(bArgs.offset), life: numOrNull(bArgs.time), droneSec: numOrNull(bArgs.drone)
+                        offset: bArgs.offset === undefined ? null : String(bArgs.offset), life: bArgs.time === undefined ? null : String(bArgs.time), droneSec: numOrNull(bArgs.drone)
                     })})`, null);
                     break;
                 }
@@ -7163,7 +8668,7 @@ async function handle(line) {
                     const textField = rest[textIdx + 1];
                     const textValueStr = rest.slice(textIdx + 2).join(" ");
                     if (textField === "itemName" && !textValueStr) {
-                        console.log("[-] itemName can't be blank");
+                        console.log("[-] itemName must not be blank");
                         break;
                     }
                     await runLoggedRpc(line.trim(), `rpc.exports.setItemStat(${JSON.stringify(textItem)}, "item", ${JSON.stringify(textField)}, ${JSON.stringify(textValueStr)})`,
@@ -7175,7 +8680,7 @@ async function handle(line) {
                 const group = rest.pop();
                 const itemNameOrId = rest.join(" ");
                 if (!itemNameOrId || !group || !field || value === undefined) {
-                    console.log("Usage: itemstat load <name|id:x>  |  itemstat <name|id:x> <hullStats|weaponStats|item|techModule> <field> <value>  |  itemstat <name|id:x> item <itemName|description> <text...>");
+                    console.log("Usage: itemstat load <name|id:x>  |  itemstat <name|id:x> <hullStats|weaponStats|item|module> <field> <value>  |  itemstat <name|id:x> item <itemName|description> <text...>");
                     break;
                 }
                 const statValue = (value === "true") ? 1 : (value === "false") ? 0 : Number(value);
@@ -7209,7 +8714,7 @@ async function handle(line) {
             case "team": {
                 if (rest[0] && rest[0].toLowerCase() === "step") {
                     const tt = parseInt(rest[1], 10);
-                    if (!(tt >= 0 && tt <= 2)) { console.log("usage: team step <0|1|2> [name]  - applies the team setter one step at a time on one enemy and prints what each step changed"); break; }
+                    if (!(tt >= 0 && tt <= 2)) { console.log("usage: team step <0|1|2> [name]  - single-step team setter on one enemy; prints changes per step"); break; }
                     await runLoggedRpc("team step", `rpc.exports.teamStep(${JSON.stringify({ team: tt, name: rest.slice(2).join(" ") || null })})`, null, { skipLog: true, timeoutMs: 30000 });
                     break;
                 }
@@ -7472,6 +8977,13 @@ async function handle(line) {
                     await runLoggedRpc(line.trim(), `rpc.exports.applyRoomAscii(${JSON.stringify(roomPath)}, ${JSON.stringify(ascii)})`, `wg.ascii|${roomPath.toLowerCase()}`);
                     break;
                 }
+                if (sub === "setdata") {
+                    const roomPath = rest[1];
+                    const json = rest.slice(2).join("");
+                    if (!roomPath || !json) { console.log("[-] usage: wg setdata <roomPath> <json from the grid editor>"); break; }
+                    await runLoggedRpc(line.trim(), `rpc.exports.setRoomData(${JSON.stringify(roomPath)}, ${JSON.stringify(json)})`, `wg.ascii|${roomPath.toLowerCase()}`);
+                    break;
+                }
                 if (sub === "prop") {
                     const roomPath = rest[1];
                     const field = rest[2];
@@ -7539,7 +9051,7 @@ async function handle(line) {
                     const json = rest.slice(1).join(" ");
                     if (!json) { console.log('[-] usage: promo spoof <jsonOpts>  e.g. promo spoof {"enabled":true,"codeName":"SUMMER2026","luck":5,"entries":[{"parser":"cez","enabled":true,"json":"{...}"}]}'); break; }
                     let opts;
-                    try { opts = JSON.parse(json); } catch (e) { console.log("[-] promo spoof: couldn't parse JSON - " + e.message); break; }
+                    try { opts = JSON.parse(json); } catch (e) { console.log("[-] promo spoof: JSON parse failed: " + e.message); break; }
                     await runLoggedRpc(line.trim(), `rpc.exports.setPromoSpoof(${JSON.stringify(opts)})`, "promo.spoof");
                     break;
                 }
@@ -7647,7 +9159,7 @@ async function handle(line) {
             }
             case "exit":
             case "quit":
-                console.log("[*] Standalone script: nothing to exit - unload it from the injector.");
+                console.log("[*] Standalone script: exit not applicable. Unload from the injector.");
                 break;
             default:
                 sendRpcCommand(line);
@@ -7664,7 +9176,8 @@ const ITEM_CONFIG = { itemName: null, amount: null, rarity: null };
 const ENEMY_CONFIG = {
     enemyName: null, targetRarity: null, duplicateCount: 0,
     health: null, contactDamage: null, damageScale: null, forceBroken: false,
-    team: null, targetsSameTeam: null
+    team: null, targetsSameTeam: null,
+    knockbackResistance: null, bulletSpeed: null, size: null, targetRange: null, boosted: false, extra: null
 };
 const HEAVY_ENEMY_NAMES = new Set(["Luxurge"]);
 const SANDBOX_CONFIG = {
@@ -7831,7 +9344,7 @@ function dumpStaticArrayObjects(image, className, arrayFieldName, fieldNames) {
     try { arr = cls.field(arrayFieldName).value; }
     catch (e) { return { error: `[stage:static-field-read] ${className}.${arrayFieldName}: ${e}` }; }
     if (!arr || arr.length === 0) {
-        return { error: `${className}.${arrayFieldName} is null/empty - not populated yet (may need a scene/world loaded first)` };
+        return { error: `${className}.${arrayFieldName} is null/empty (scene/world load may be required)` };
     }
     const out = [];
     for (let i = 0; i < arr.length; i++) {
@@ -7932,20 +9445,56 @@ function describeItemStats(itemObj) {
         }
     } catch (e) { out.weaponStats = null; }
     try {
-        const tm = itemObj.field("techModule").value;
-        if (tm && !tm.handle.isNull()) {
-            out.techModule = { className: tm.class.name, fields: {} };
-            for (const f of tm.class.fields) {
-                if (f.isStatic) continue;
-                const typeName = (f.type && f.type.name) || "";
-                if (!NUMERIC_FIELD_TYPES.test(typeName)) continue;
-                try { out.techModule.fields[f.name] = tm.field(f.name).value; } catch (e) {}
-            }
-        } else {
-            out.techModule = null;
-        }
-    } catch (e) { out.techModule = null; }
+        const mod = readFieldRows(itemModuleStats(itemObj));
+        out.module = Object.keys(mod).length ? { fields: mod } : null;
+    } catch (e) { out.module = null; out.moduleError = String(e); }
     return out;
+}
+function itemModuleStats(itemObj) {
+    const models = [];
+    const take = (go) => { if (go && !go.handle.isNull() && !models.some((m) => m.handle.equals(go.handle))) models.push(go); };
+    take(itemObj.field("model").value);
+    let overrides = null;
+    try { overrides = itemObj.field("rarityModelOverrides").value; } catch (e) {}
+    if (overrides) for (let i = 0; i < overrides.length; i++) take(overrides.get(i));
+    const rows = [];
+    for (const go of models) rows.push(...componentFieldRows(go, false));
+    return rows;
+}
+function componentFieldRows(go, includePrivate) {
+    const behaviour = Il2Cpp.domain.assembly("UnityEngine.CoreModule").image.class("UnityEngine.MonoBehaviour");
+    const found = go.method("GetComponentsInternal", 6).invoke(behaviour.type.object, true, true, true, false, NULL);
+    const comps = new Il2Cpp.Array(found.handle), rows = [];
+    for (let i = 0; i < comps.length; i++) {
+        const comp = comps.get(i);
+        if (!comp || comp.handle.isNull()) continue;
+        for (let k = comp.class; k && k.name !== "MonoBehaviour"; k = k.parent) {
+            for (const f of k.fields) {
+                try {
+                    if (f.isStatic || (!includePrivate && f.modifier === "private")) continue;
+                    const type = f.type.name, name = f.name, base = comp.class.name + "." + name;
+                    if (NUMERIC_FIELD_TYPES.test(type)) {
+                        rows.push({ key: base, get: () => comp.field(name).value, set: (v) => { comp.field(name).value = v; } });
+                    } else if (type === "UnityEngine.Vector2") {
+                        for (const axis of ["x", "y"]) rows.push({ key: base + "." + axis,
+                            get: () => comp.field(name).value.field(axis).value, set: (v) => { comp.field(name).value.field(axis).value = v; } });
+                    }
+                } catch (e) {}
+            }
+        }
+    }
+    return rows;
+}
+function readFieldRows(rows) {
+    const out = {};
+    for (const r of rows) if (!(r.key in out)) { try { out[r.key] = r.get(); } catch (e) {} }
+    return out;
+}
+function writeFieldRows(rows, key, value) {
+    const want = String(key).trim().toLowerCase();
+    const hits = rows.filter((r) => r.key.toLowerCase() === want);
+    for (const r of hits) r.set(value);
+    return hits.length;
 }
 const ITEM_DIRECT_FIELDS = ["stackLimit", "rewardWeight", "isRelic", "relicRarity", "orderID", "alphabeticalOnlyOrderID"];
 
@@ -7964,13 +9513,22 @@ function parseBoolLoose(v) {
         if (t === "true" || t === "1" || t === "yes" || t === "on") return true;
         if (t === "false" || t === "0" || t === "no" || t === "off" || t === "") return false;
     }
-    throw new Error(`can't read "${v}" as a boolean - use true/false or 1/0`);
+    throw new Error(`invalid boolean "${v}"; expected true/false or 1/0`);
 }
 function readManagedString(obj, fieldName) {
     const v = obj.field(fieldName).value;
     return (v && v.handle && !v.handle.isNull()) ? cleanString(v.toString()) : "";
 }
 const LOOT_PINS = [];
+let gcHandleFns = null;
+function holdObj(o) {
+    if (!gcHandleFns) {
+        const fn = (name, ret, args) => new NativeFunction(Il2Cpp.module.getExportByName(name), ret, args);
+        gcHandleFns = [fn("il2cpp_gchandle_new", "pointer", ["pointer", "bool"]), fn("il2cpp_gchandle_free", "void", ["pointer"])];
+    }
+    const handle = gcHandleFns[0](o.handle, 1);
+    return () => gcHandleFns[1](handle);
+}
 let gcHandleNewFn = undefined;
 function rawGcHandleNew() {
     if (gcHandleNewFn !== undefined) return gcHandleNewFn;
@@ -8000,7 +9558,7 @@ function setItemStatField(itemObj, group, fieldName, value) {
         if (textField) {
             const text = (value === null || value === undefined) ? "" : String(value);
             if (textField === "itemName" && text.trim() === "") {
-                throw new Error("itemName can't be blank - item lookups and spawning key off it");
+                throw new Error("itemName must not be blank (used by item lookup and spawning)");
             }
             itemObj.field(textField).value = pinObj(Il2Cpp.string(text));
             return readManagedString(itemObj, textField);
@@ -8011,13 +9569,12 @@ function setItemStatField(itemObj, group, fieldName, value) {
         itemObj.field(fieldName).value = value;
         return itemObj.field(fieldName).value;
     }
-    if (group === "techModule") {
-        const tm = itemObj.field("techModule").value;
-        if (!tm || tm.handle.isNull()) throw new Error("this item has no techModule");
-        tm.field(fieldName).value = value;
-        return tm.field(fieldName).value;
+    if (group === "module") {
+        const rows = itemModuleStats(itemObj);
+        if (!writeFieldRows(rows, fieldName, value)) throw new Error(`no module field "${fieldName}" on this item; see field list`);
+        return readFieldRows(rows)[rows.find((r) => r.key.toLowerCase() === String(fieldName).toLowerCase()).key];
     }
-    throw new Error(`unknown stat group "${group}" - expected "hullStats", "weaponStats", "item", or "techModule"`);
+    throw new Error(`unknown stat group "${group}" - expected "hullStats", "weaponStats", "item", or "module"`);
 }
 
 Il2Cpp.perform(() => {
@@ -8085,7 +9642,7 @@ Il2Cpp.perform(() => {
                     }
                 } catch (e) {}
             }
-            throw new Error(`[sig] ${label}: could not resolve (signature matches: ${hits.length}) - re-run 'selftest' and compare dump.cs with the new dump`);
+            throw new Error(`[sig] ${label}: unresolved (signature matches: ${hits.length}); run selftest and compare dumps`);
         }
     };
     const SIG_SPECS = {
@@ -8144,7 +9701,7 @@ Il2Cpp.perform(() => {
             let lootGuardHits = 0;
             function makeEmptyLootResult() {
                 try { return Il2Cpp.array(lootMethod.returnType.class.elementClass, []); }
-                catch (e) { console.log("[loot-guard] couldn't build an empty result array: " + e); return null; }
+                catch (e) { console.log("[loot-guard] empty result array creation failed: " + e); return null; }
             }
             lootMethod.implementation = function (lootEntry, rarity, luck, context) {
                 let entryOk = false;
@@ -8196,13 +9753,13 @@ Il2Cpp.perform(() => {
                             console.log("[loot-abort] retry also failed: " + e3);
                             const empty = makeEmptyLootResult();
                             if (!empty) throw err;
-                            console.log("[loot-abort] returning no drops so the death routine can finish");
+                            console.log("[loot-abort] empty drop list returned to complete death routine");
                             return empty;
                         }
                     } else {
                         const empty = makeEmptyLootResult();
                         if (!empty) throw err;
-                        console.log("[loot-abort] returning no drops so the death routine can finish");
+                        console.log("[loot-abort] empty drop list returned to complete death routine");
                         return empty;
                     }
                 }
@@ -8231,7 +9788,7 @@ Il2Cpp.perform(() => {
         } catch (err) {
             if (wasReady) {
                 SUBSYSTEM.item.lastConfigureError = String(err);
-                console.log("[!] Item configure failed (" + err + ") - keeping the existing working hook " + hookedItemClassName + "." + hookedItemMethodName);
+                console.log("[!] Item configure failed (" + err + "); existing hook retained " + hookedItemClassName + "." + hookedItemMethodName);
                 return { ok: false, error: String(err), keptExistingHook: true, className: hookedItemClassName, methodName: hookedItemMethodName };
             }
             SUBSYSTEM.item.ready = false;
@@ -8253,7 +9810,7 @@ Il2Cpp.perform(() => {
             resolvedItemInputKey = ITEM_CONFIG.itemName;
             console.log(`[item] locked onto "${ITEM_CONFIG.itemName}" (${reason})`);
             if (reason === "ambiguous") {
-                console.log(`[item] ambiguous match, picked first of ${matches.length}: ${matches.map(m => m.name).join(", ")}`);
+                console.log(`[item] ambiguous match, first of ${matches.length} selected: ${matches.map(m => m.name).join(", ")}`);
             }
         } else if (reason !== "not_populated") {
             console.log(`[item] "${ITEM_CONFIG.itemName}" not found (${reason})`);
@@ -8310,6 +9867,7 @@ Il2Cpp.perform(() => {
     function resolveSpawnRarityArg(enemyObj, wanted) {
         const boost = lastSpawnBoostLevel !== null ? lastSpawnBoostLevel : 0;
         const base = enemyBaseRarityOf(enemyObj);
+        if (wanted === null || wanted === undefined) wanted = base;
         if (wanted !== null && wanted !== undefined) return VISUAL_BY_BOOST ? { arg: wanted - visualBoostFor(wanted, base), boostArg: visualBoostFor(wanted, base), boost, base, worldBase: lastWorldBaseRarity, resulting: wanted, mode: "target" } : { arg: wanted - boost, boostArg: boost, boost, base, worldBase: lastWorldBaseRarity, resulting: wanted, mode: "target" };
         if (base !== null && lastWorldBaseRarity !== null) return { arg: base - lastWorldBaseRarity, boostArg: boost, boost, base, worldBase: lastWorldBaseRarity, resulting: boost + base - lastWorldBaseRarity, mode: "natural" };
         const a = base !== null ? base : 0;
@@ -8344,7 +9902,7 @@ Il2Cpp.perform(() => {
         if (!comp || comp.handle.isNull()) return false;
         try {
             if (!EnemyClass.isAssignableFrom(comp.class)) {
-                if (label) console.log(`[track] DROPPED "${label}": stored reference is no longer an Enemy (now ${comp.class.name})`);
+                if (label) console.log(`[track] DROPPED "${label}": stored reference type changed (current: ${comp.class.name})`);
                 return false;
             }
         } catch (err) {
@@ -8354,7 +9912,7 @@ Il2Cpp.perform(() => {
         try {
             const health = comp.field("health").value;
             if (typeof health !== "number" || !Number.isFinite(health)) {
-                if (label) console.log(`[track] DROPPED "${label}": health field read implausible value (${health}) - likely corrupted instance`);
+                if (label) console.log(`[track] DROPPED "${label}": implausible health value (${health}), instance possibly corrupt`);
                 return false;
             }
         } catch (err) {
@@ -8390,13 +9948,13 @@ Il2Cpp.perform(() => {
             try {
                 src.field("jfb").value = TeamPlayer;
             } catch (teamErr) {
-                console.log("[sandbox] couldn't stamp team on cn damage source (jdv field): " + teamErr);
+                console.log("[sandbox] team assignment on cn damage source failed (jdv): " + teamErr);
             }
             killSourceCn = src;
             console.log("[sandbox] kill damage-source (cn) constructed for Damage(float, source) path");
         } catch (e) {
             killSourceCn = null;
-            console.log("[sandbox] couldn't construct cn damage source, falling back to Damage(float) only: " + e);
+            console.log("[sandbox] cn damage source construction failed; fallback Damage(float): " + e);
         }
         return killSourceCn;
     }
@@ -8521,7 +10079,7 @@ Il2Cpp.perform(() => {
                     TeamPlayer = csClass.field("Player").value;
                     TeamNeutral = csClass.field("Neutral").value;
                 } catch (e) {
-                    console.log("[enemy] couldn't resolve 'cs' team enum, falling back to raw numbers (may not work): " + e);
+                    console.log("[enemy] cs team enum unresolved; fallback to raw values: " + e);
                     TeamEnemy = 0; TeamPlayer = 1; TeamNeutral = 2;
                 }
             }
@@ -8577,7 +10135,7 @@ Il2Cpp.perform(() => {
                 }
                 const isHeavy = HEAVY_ENEMY_NAMES.has(spawnName);
                 if (!isManual && isHeavy && ENEMY_CONFIG.duplicateCount > 0 && VERBOSE) {
-                    logEnemySpawn(() => `[enemy] duplicateCount=${ENEMY_CONFIG.duplicateCount} IGNORED for "${spawnName}": known heavy multi-part spawn, duplicating it synchronously freezes the game`);
+                    logEnemySpawn(() => `[enemy] duplicateCount=${ENEMY_CONFIG.duplicateCount} IGNORED for "${spawnName}": heavy multi-part spawn; synchronous duplication freezes the game`);
                 }
                 if (!isManual && !isHeavy && ENEMY_CONFIG.duplicateCount > 0) {
                     diag("spawn:dup-loop-start", { duplicateCount: ENEMY_CONFIG.duplicateCount });
@@ -8613,7 +10171,7 @@ Il2Cpp.perform(() => {
         } catch (err) {
             if (wasReady) {
                 SUBSYSTEM.enemy.lastConfigureError = String(err);
-                console.log("[!] Enemy configure failed (" + err + ") - keeping the existing working hook " + hookedEnemyClassName + "." + hookedEnemyMethodName);
+                console.log("[!] Enemy configure failed (" + err + "); existing hook retained " + hookedEnemyClassName + "." + hookedEnemyMethodName);
                 return { ok: false, error: String(err), keptExistingHook: true, className: hookedEnemyClassName, methodName: hookedEnemyMethodName };
             }
             SUBSYSTEM.enemy.ready = false;
@@ -8718,7 +10276,7 @@ Il2Cpp.perform(() => {
         if (cands.length === 0) {
             if (!ENEMY_SPRITE_FIELDS.missing) {
                 ENEMY_SPRITE_FIELDS.missing = true;
-                console.log("[sig] EnemyObject has no UnityEngine.Sprite fields at all - enemy icon/iconMask access will fail (enemypart still works)");
+                console.log("[sig] EnemyObject has no UnityEngine.Sprite fields at all - enemy icon/iconMask access will fail (enemypart unaffected)");
                 try {
                     const dump = [];
                     for (let k = cls; k; k = k.parent) {
@@ -8727,7 +10285,7 @@ Il2Cpp.perform(() => {
                         let fs = []; try { fs = k.fields; } catch (e) {}
                         for (const f of fs) { try { if (!f.isStatic) dump.push(`${kn}.${f.name}:${SIG.tn(f.type)}@0x${f.offset.toString(16)}`); } catch (e) {} }
                     }
-                    console.log("[sig] EnemyObject instance fields (look for the new icon holder - a wrapper class, array or struct?): " + dump.join(", "));
+                    console.log("[sig] EnemyObject instance fields (icon holder candidates): " + dump.join(", "));
                 } catch (e) {}
             }
             return ENEMY_SPRITE_FIELDS;
@@ -8903,7 +10461,7 @@ Il2Cpp.perform(() => {
                 }
             } catch (e) {}
         }
-        if (lootOwnerMissLogs++ < 5) console.log("[loot-roll] rolled entry " + hs + " is not held by any edited enemy's lootTables (game built it elsewhere)");
+        if (lootOwnerMissLogs++ < 5) console.log("[loot-roll] rolled entry " + hs + ": not present in edited lootTables");
         return null;
     }
     let lootHealAt = 0;
@@ -9109,8 +10667,8 @@ Il2Cpp.perform(() => {
         const rarityTokens = lootTokens(cfg.rarity), weightTokens = lootTokens(cfg.weight),
               amountTokens = lootTokens(cfg.amount), chanceTokens = lootTokens(cfg.chance);
         const n = itemNames.length;
-        if (rarityTokens.length !== n) return { ok: false, error: `rarity has ${rarityTokens.length} entries but items has ${n} names - one per item: "1/6" (bracket) or "{1 3 5}" (exact rarities)` };
-        if (weightTokens.length !== 0 && weightTokens.length !== n) return { ok: false, error: `weight has ${weightTokens.length} entries for ${n} items - one per item ("10", "{10 5 1}" per rarity, or "auto"), or leave it blank` };
+        if (rarityTokens.length !== n) return { ok: false, error: `rarity has ${rarityTokens.length} entries but items has ${n} names ; required: one per item, "1/6" (bracket) or "{1 3 5}" (exact)` };
+        if (weightTokens.length !== 0 && weightTokens.length !== n) return { ok: false, error: `weight has ${weightTokens.length} entries for ${n} items ; required: one per item ("10", "{10 5 1}", "auto") or blank` };
         if (amountTokens.length !== 0 && amountTokens.length !== 1 && amountTokens.length !== n) return { ok: false, error: `amount has ${amountTokens.length} entries for ${n} items - one per item, one for all, or blank` };
         if (chanceTokens.length !== 0 && chanceTokens.length !== n) return { ok: false, error: `chance has ${chanceTokens.length} entries for ${n} items - one per item or blank` };
         const specs = [];
@@ -9133,10 +10691,10 @@ Il2Cpp.perform(() => {
                 else if (wTok.group) {
                     spec.weightList = lootGroupNums(wTok.text);
                     if (spec.weightList.some((x) => !Number.isFinite(x))) return { ok: false, error: `weight {${wTok.text}} isn't numeric` };
-                    if (spec.weightList.length !== rarities.length) return { ok: false, error: `"${itemName}": weight {${wTok.text}} has ${spec.weightList.length} value(s) but the item has ${rarities.length} rarit${rarities.length === 1 ? "y" : "ies"} (${rarities.join(" ")}) - one value per rarity` };
+                    if (spec.weightList.length !== rarities.length) return { ok: false, error: `"${itemName}": weight {${wTok.text}} has ${spec.weightList.length} value(s) but the item has ${rarities.length} rarit${rarities.length === 1 ? "y" : "ies"} (${rarities.join(" ")}) ; required: one per rarity` };
                 } else {
                     spec.weight = Number(wTok.text);
-                    if (!Number.isFinite(spec.weight)) return { ok: false, error: `weight "${wTok.text}" isn't numeric (number, {list} or auto)` };
+                    if (!Number.isFinite(spec.weight)) return { ok: false, error: `weight "${wTok.text}" invalid (expected number, {list} or auto)` };
                 }
                 if (amountTokens.length) {
                     const aTok = amountTokens.length === 1 ? amountTokens[0] : amountTokens[i];
@@ -9170,7 +10728,7 @@ Il2Cpp.perform(() => {
         try {
             if (Il2Cpp.gc.isEnabled) { Il2Cpp.gc.isEnabled = false; paused = true; }
         } catch (e) {
-            if (!gcPauseWarned) { gcPauseWarned = true; console.log("[loot-table] WARNING: couldn't pause the GC for the table build: " + e); }
+            if (!gcPauseWarned) { gcPauseWarned = true; console.log("[loot-table] WARNING: GC pause failed during table build: " + e); }
         }
         try { return fn(); }
         finally { if (paused) { try { Il2Cpp.gc.isEnabled = true; } catch (e) { console.log("[loot-table] FAILED to re-enable the GC: " + e); } } }
@@ -9208,7 +10766,7 @@ Il2Cpp.perform(() => {
         if (!edit) return { ok: false, error: "unknown edit" };
         if (LOOT_APPLYING) {
             if (quiet) return { ok: false, error: "another loot apply is in progress" };
-            return { ok: true, deferred: true, tier: edit.tierIdx, note: "another loot apply was in progress; this edit is saved and is applied within a moment" };
+            return { ok: true, deferred: true, tier: edit.tierIdx, note: "loot apply in progress; edit saved and queued" };
         }
         LOOT_APPLYING = true;
         try { return applyLootEditLocked(key, edit, quiet); } finally { LOOT_APPLYING = false; }
@@ -9234,7 +10792,7 @@ Il2Cpp.perform(() => {
             if (edit.appliedRun === lootRunToken) continue;
             if (edit.enemyObj && edit.appliedHandle && lootTierHandleOf(edit) === edit.appliedHandle) {
                 edit.appliedRun = lootRunToken;
-                console.log(`[loot-table] ${key} still intact (${reason}) - not rebuilding`);
+                console.log(`[loot-table] ${key} intact (${reason}); rebuild skipped`);
                 continue;
             }
             try {
@@ -9262,7 +10820,7 @@ Il2Cpp.perform(() => {
                 if (hullHandle !== lastHullSeen) {
                     lastHullSeen = hullHandle;
                     lootRunToken++;
-                    console.log("[loot-table] run detected" + (LOOT_EDITS.size ? ` - applying ${LOOT_EDITS.size} pending loot edit(s) now and again shortly` : ""));
+                    console.log("[loot-table] run detected" + (LOOT_EDITS.size ? ` - applying ${LOOT_EDITS.size} pending loot edit(s) now with scheduled reapply` : ""));
                     try { syncLootEdits("run detected"); } catch (e) {}
                     setTimeout(() => { try { applyPendingLootEdits("run start"); } catch (e) {} }, 1500);
                 }
@@ -9343,7 +10901,7 @@ Il2Cpp.perform(() => {
                     const label = "CompendiumManager." + m.name;
                     const listener = { onEnter() { try { lootSyncFromHook(label + ":enter"); } catch (e) {} } };
                     if (LOOT_SYNC_ONLEAVE) listener.onLeave = function () { try { lootSyncFromHook(label + ":leave"); } catch (e) {} };
-                    LOOT_SYNC.hooks.push(Interceptor.attach(m.virtualAddress, listener));
+                    LOOT_SYNC.hooks.push(Interceptor.attach(m.virtualAddress, listener.onLeave ? listener : listener.onEnter));
                     report.compendiumHooked++;
                 } catch (e) { report.errors.push("hook " + m.name + ": " + e); }
             }
@@ -9372,7 +10930,7 @@ Il2Cpp.perform(() => {
                         }
                     };
                     if (LOOT_SYNC_ONLEAVE) enemyListener.onLeave = function () { try { lootSyncFromHook(label + ":leave"); } catch (e) {} };
-                    LOOT_SYNC.hooks.push(Interceptor.attach(m.virtualAddress, enemyListener));
+                    LOOT_SYNC.hooks.push(Interceptor.attach(m.virtualAddress, enemyListener.onLeave ? enemyListener : enemyListener.onEnter));
                     report.enemyRefreshHook = label;
                 } else {
                     report.errors.push(`EnemyObject (${worldType}, Int32) refresh method: ${cands.length} candidates (need exactly 1) - not hooked`);
@@ -9388,7 +10946,7 @@ Il2Cpp.perform(() => {
     function setEnemyLootTier(enemyObj, tier, specs) {
         ensureLootClasses();
         const tables = enemyObj.field("lootTables").value;
-        if (!tables) throw new Error("lootTables is null on this enemy");
+        if (!tables) throw new Error("enemy lootTables is null");
         const newArr = buildLootTierArray(specs, enemyObj, tier);
         if (tier >= tables.length && tier <= 7) {
             const rowClass = tables.object.class.elementClass;
@@ -9409,7 +10967,7 @@ Il2Cpp.perform(() => {
     const ENEMY_BOOL_FIELDS = new Set(["isTitan", "checkObstruction", "isHazard", "isSecret", "isRealEnemy"]);
     const ENEMY_TEXT_FIELDS = new Set(["enemyName", "description"]);
     const ENEMY_INT_FIELDS = new Set(["fixedCount", "orderID", "baseRarity", "generationPositioning", "airPositioning", "tileSizeX", "tileSizeY"]);
-    const ENEMY_FLOAT_FIELDS = new Set(["weight", "frequency", "difficulty", "gateDistanceFactor"]);
+    const ENEMY_FLOAT_FIELDS = new Set(["weight", "frequency", "difficulty", "gateDistanceFactor", "maxHealth", "damage", "iconScale"]);
     const ENEMY_SPAWN_FIELDS = new Set([...ENEMY_BOOL_FIELDS, ...ENEMY_TEXT_FIELDS, ...ENEMY_INT_FIELDS, ...ENEMY_FLOAT_FIELDS]);
     const ENEMY_ENUM_FIELD_CLASS_NAMES = { baseRarity: "fq", generationPositioning: "sw", airPositioning: "sx" };
     let EnemyEnumFieldClasses = {};
@@ -9422,19 +10980,36 @@ Il2Cpp.perform(() => {
         }
         return EnemyEnumFieldClasses[fieldName];
     }
+    function enemyPrefabRows(enemyObj) {
+        const model = enemyObj.field("model").value;
+        return (model && !model.handle.isNull()) ? componentFieldRows(model, false) : [];
+    }
+    function looseNumber(raw) {
+        const t = String(raw).trim().toLowerCase();
+        if (t === "true") return 1;
+        if (t === "false") return 0;
+        const n = Number(t);
+        if (t === "" || !Number.isFinite(n)) throw new Error(`"${raw}" is not a number or true/false`);
+        return n;
+    }
     function setEnemyObjectField(enemyObj, fieldName, rawValue) {
+        if (fieldName.indexOf(".") >= 0) {
+            const rows = enemyPrefabRows(enemyObj);
+            if (!writeFieldRows(rows, fieldName, looseNumber(rawValue))) throw new Error(`no prefab field "${fieldName}" on this enemy; see field list`);
+            return readFieldRows(rows)[rows.find((r) => r.key.toLowerCase() === fieldName.toLowerCase()).key];
+        }
         if (!ENEMY_SPAWN_FIELDS.has(fieldName)) {
             throw new Error(`unknown EnemyObject field "${fieldName}" - expected one of: ${Array.from(ENEMY_SPAWN_FIELDS).join(", ")}`);
         }
         if (fieldName === "tileSizeX" || fieldName === "tileSizeY") {
             const ts = enemyObj.field("tileSize").value;
-            ts.field(fieldName === "tileSizeX" ? "x" : "y").value = Math.trunc(Number(rawValue));
-            return enemyObj.field("tileSize").value.field(fieldName === "tileSizeX" ? "x" : "y").value;
+            ts.field(fieldName === "tileSizeX" ? "m_X" : "m_Y").value = Math.trunc(Number(rawValue));
+            return enemyObj.field("tileSize").value.field(fieldName === "tileSizeX" ? "m_X" : "m_Y").value;
         }
         if (ENEMY_TEXT_FIELDS.has(fieldName)) {
             const text = (rawValue === null || rawValue === undefined) ? "" : String(rawValue);
             if (fieldName === "enemyName" && text.trim() === "") {
-                throw new Error("enemyName can't be blank - WorldGenerator can't spawn an enemy with an empty name");
+                throw new Error("enemyName must not be blank (required by WorldGenerator)");
             }
             enemyObj.field(fieldName).value = pinObj(Il2Cpp.string(text));
             return readManagedString(enemyObj, fieldName);
@@ -9459,7 +11034,7 @@ Il2Cpp.perform(() => {
         for (const f of ["weight", "frequency", "difficulty", "gateDistanceFactor", "fixedCount",
                           "isTitan", "baseRarity", "orderID", "checkObstruction",
                           "isHazard", "isSecret", "isRealEnemy",
-                          "generationPositioning", "airPositioning"]) {
+                          "generationPositioning", "airPositioning", "maxHealth", "damage", "iconScale"]) {
             try { out[f] = enemyObj.field(f).value; } catch (e) { out[f] = null; }
         }
         for (const f of ["enemyName", "description"]) {
@@ -9467,8 +11042,8 @@ Il2Cpp.perform(() => {
         }
         try {
             const ts = enemyObj.field("tileSize").value;
-            out.tileSizeX = ts.field("x").value;
-            out.tileSizeY = ts.field("y").value;
+            out.tileSizeX = ts.field("m_X").value;
+            out.tileSizeY = ts.field("m_Y").value;
         } catch (e) { out.tileSizeX = null; out.tileSizeY = null; }
         try {
             const req = enemyObj.field("requiredEnemies").value;
@@ -9480,6 +11055,7 @@ Il2Cpp.perform(() => {
                 }
             }
         } catch (e) { out.requiredEnemies = []; }
+        try { out.prefab = readFieldRows(enemyPrefabRows(enemyObj)); } catch (e) { out.prefab = null; out.prefabError = String(e); }
         return out;
     }
     const PO_NAMES = ["DestroyedBy", "Destroyed", "HookDamage", "BiteDamage", "StompDamage", "BulletDamage", "MechanismDamage", "BombDamage", "MaxBounces", "BurnTime", "Damage", "SelfDamage", "ShieldCooldown", "ShieldHealth", "Cooldown", "Knockback", "Loot", "AddedContactRange", "ContactDamage", "ContactRange", "AddedWeaponRange", "ViewRange", "AddedViewRange", "DamagePerSecond", "FireRate", "AirJumps", "FlightTime", "JumpPower", "DashCooldown", "DashPower", "TechSlots", "Speed", "KillHealing", "LegHealth", "TentacleHealth", "Health", "AddedJumps", "AddedFlightTime", "AddedJumpPower", "AddedTechSlots", "AddedSpeed", "AddedAcceleration", "AddedKnockback", "AddedLoot", "AddedFireRate", "Healing", "AddedHealth", "EnemyCoreColor", "CoreColor", "StackLimit"];
@@ -9502,10 +11078,10 @@ Il2Cpp.perform(() => {
             return v;
         }
         const t = String(v === undefined || v === null ? "" : v).trim();
-        if (t === "") throw new Error("attribute type is required (name or number - see the types list)");
+        if (t === "") throw new Error("attribute type is required (name or number; see types list)");
         if (/^-?\d+$/.test(t)) return poFromInput(parseInt(t, 10));
         const i = PO_NAMES.findIndex((n) => n.toLowerCase() === t.toLowerCase());
-        if (i === -1) throw new Error(`unknown attribute type "${t}" - see the types list`);
+        if (i === -1) throw new Error(`unknown attribute type "${t}" ; see types list`);
         return i;
     }
     function clamp01(x) { return Math.min(1, Math.max(0, Number(x))); }
@@ -9532,7 +11108,7 @@ Il2Cpp.perform(() => {
         if ((parts.length === 3 || parts.length === 4) && parts.every(Number.isFinite)) {
             return { r: parts[0], g: parts[1], b: parts[2], a: parts.length === 4 ? parts[3] : 1 };
         }
-        throw new Error(`can't read color "${t}" - use #RRGGBB, #RRGGBBAA, or r,g,b[,a] as 0-1 floats`);
+        throw new Error(`invalid color "${t}"; expected #RRGGBB, #RRGGBBAA, or r,g,b[,a] as 0-1 floats`);
     }
     function readStructString(vt, name) {
         const v = vt.field(name).value;
@@ -9592,12 +11168,13 @@ Il2Cpp.perform(() => {
         const fieldName = enemyTextKind(cfg.kind);
         const action = (cleanStr(cfg.action) || "set").toLowerCase();
         if (action !== "set" && action !== "add" && action !== "remove") throw new Error(`action must be set, add or remove, got "${action}"`);
-        const rowN = Number(cfg.row);
+        const blank = (v) => v === null || v === undefined || v === "";
+        const rowN = blank(cfg.row) ? NaN : Number(cfg.row);
         if (!Number.isInteger(rowN) || rowN < 0) throw new Error("row must be a whole number >= 0");
         ensureEnemyTextClasses();
         const enemyObj = resolved.match;
         let outer = enemyObj.field(fieldName).value;
-        if (!outer || outer.handle.isNull()) throw new Error(`${fieldName} is null on this enemy - nothing to edit`);
+        if (!outer || outer.handle.isNull()) throw new Error(`${fieldName} is null on this enemy`);
         const pathLabel = resolved.category + "/" + resolved.name;
         if (action === "add" && rowN >= outer.length) {
             if (rowN > ENEMY_TEXT_MAX_ROW) throw new Error(`row ${rowN} is beyond the max row ${ENEMY_TEXT_MAX_ROW}`);
@@ -9613,7 +11190,7 @@ Il2Cpp.perform(() => {
         const rowArr = outer.get(rowN);
         const rowLen = (rowArr && !rowArr.handle.isNull()) ? rowArr.length : 0;
         if (action === "set") {
-            const idx = Number(cfg.index);
+            const idx = blank(cfg.index) ? NaN : Number(cfg.index);
             if (!Number.isInteger(idx) || idx < 0 || idx >= rowLen) throw new Error(`index ${cfg.index} out of range - row ${rowN} has ${rowLen} entr${rowLen === 1 ? "y" : "ies"}`);
             const f = cleanStr(cfg.field);
             if (!f) throw new Error("field is required (type, name, value, color, isDiff, dynamicallyChanged)");
@@ -9644,7 +11221,7 @@ Il2Cpp.perform(() => {
             outer.set(rowN, newRow);
             return { ok: true, enemyPath: pathLabel, kind: fieldName, row: rowN, action, entry: describeTextEntry(entry, rowLen), rowLength: rowLen + 1 };
         }
-        const idx = Number(cfg.index);
+        const idx = blank(cfg.index) ? NaN : Number(cfg.index);
         if (!Number.isInteger(idx) || idx < 0 || idx >= rowLen) throw new Error(`index ${cfg.index} out of range - row ${rowN} has ${rowLen} entr${rowLen === 1 ? "y" : "ies"}`);
         let removed = null;
         const newRow = rebuildTextRow(rowArr, (list) => { removed = list.splice(idx, 1)[0]; return list; });
@@ -9677,7 +11254,7 @@ Il2Cpp.perform(() => {
                 console.log(`[worldgen] rb enum resolved at runtime: Left=${l}, Right=${r}`);
                 return;
             }
-        } catch (e) { console.log("[worldgen] couldn't read rb.Left/Right at runtime (" + e + ") - keeping 1/-1"); }
+        } catch (e) { console.log("[worldgen] rb.Left/Right runtime read failed (" + e + ") - keeping 1/-1"); }
     }
     function sideLabel(v) { const n = enumKeyToInt(v); if (n === SIDE.L) return "L"; if (n === SIDE.R) return "R"; return Number.isNaN(n) ? String(v) : String(n); }
     let WorldGenCoreImage = null, Vector2IntClass = null, TileEnumClass = null, DoorClass = null,
@@ -9803,18 +11380,19 @@ Il2Cpp.perform(() => {
         if (!Number.isFinite(idx)) return { room: null, error: `index must be a number, got "${idxStr}"` };
         let arr;
         try { arr = getWorldRoomsArray(worldValue); }
-        catch (e) { return { room: null, error: `couldn't read RoomManager.rooms: ${e}` }; }
-        if (!arr) return { room: null, error: `no rooms loaded for world "${worldName}" yet - that world may not be loaded` };
+        catch (e) { return { room: null, error: `RoomManager.rooms read failed: ${e}` }; }
+        if (!arr) return { room: null, error: `no rooms loaded for world "${worldName}"; world may not be loaded` };
         if (idx < 0 || idx >= arr.length) return { room: null, error: `index ${idx} out of range - ${worldName} has ${arr.length} room(s) (0-${arr.length - 1})` };
         const room = arr.get(idx);
         if (!room || room.handle.isNull()) return { room: null, error: `room at ${worldName}/${idx} is null` };
         return { room, worldName, worldValue, index: idx };
     }
-    function describeDoorStruct(doorVT) {
+    const markerTop = (room) => room.field("bounds").value.field("size").value.field("y").value;
+    function describeDoorStruct(doorVT, top) {
         const bottom = doorVT.field("bottom").value;
         return {
             x: bottom.field("m_X").value,
-            y: bottom.field("m_Y").value,
+            y: bottom.field("m_Y").value + top,
             height: doorVT.field("height").value,
             side: sideLabel(doorVT.field("side").value)
         };
@@ -9855,11 +11433,11 @@ Il2Cpp.perform(() => {
             isBackground: room.field("isBackground").value,
             entrance: null, exits: [], platforms: [], hazards: [], water: [], barriers: [], gates: []
         };
-        try { meta.entrance = describeDoorStruct(room.field("entrance").value); if (meta.entrance) stampRange(meta.entrance.x, meta.entrance.y, meta.entrance.y + meta.entrance.height - 1, "D"); } catch (e) { meta.entranceError = String(e); }
+        try { meta.entrance = describeDoorStruct(room.field("entrance").value, sizeY); if (meta.entrance) stampRange(meta.entrance.x, meta.entrance.y, meta.entrance.y + meta.entrance.height - 1, "D"); } catch (e) { meta.entranceError = String(e); }
         try {
             const exits = room.field("exits").value;
             if (exits) for (let i = 0; i < exits.length; i++) {
-                const d = describeDoorStruct(exits.get(i));
+                const d = describeDoorStruct(exits.get(i), sizeY);
                 meta.exits.push(d);
                 stampRange(d.x, d.y, d.y + d.height - 1, "D");
             } else { meta.exitsError = "field read as null"; }
@@ -9869,7 +11447,7 @@ Il2Cpp.perform(() => {
             if (platforms) for (let i = 0; i < platforms.length; i++) {
                 const p = platforms.get(i);
                 const left = p.field("left").value;
-                const x = left.field("m_X").value, y = left.field("m_Y").value, width = p.field("width").value;
+                const x = left.field("m_X").value, y = left.field("m_Y").value + sizeY, width = p.field("width").value;
                 meta.platforms.push({ x, y, width, connectingLeft: p.field("connectingLeft").value, connectingRight: p.field("connectingRight").value, isBreakable: p.field("isBreakable").value });
                 stampRow(x, width, y, "P");
             } else { meta.platformsError = "field read as null"; }
@@ -9879,7 +11457,7 @@ Il2Cpp.perform(() => {
             if (hazards) for (let i = 0; i < hazards.length; i++) {
                 const h = hazards.get(i);
                 const left = h.field("left").value;
-                const x = left.field("m_X").value, y = left.field("m_Y").value, width = h.field("width").value;
+                const x = left.field("m_X").value, y = left.field("m_Y").value + sizeY, width = h.field("width").value;
                 meta.hazards.push({ x, y, width });
                 stampRow(x, width, y, "H");
             } else { meta.hazardsError = "field read as null"; }
@@ -9889,7 +11467,7 @@ Il2Cpp.perform(() => {
             if (water) for (let i = 0; i < water.length; i++) {
                 const w = water.get(i);
                 const left = w.field("left").value;
-                const x = left.field("m_X").value, y = left.field("m_Y").value;
+                const x = left.field("m_X").value, y = left.field("m_Y").value + sizeY;
                 const width = w.field("width").value, maxDepth = w.field("maxDepth").value;
                 meta.water.push({ x, y, width, maxDepth, leftWallHeight: w.field("leftWallHeight").value, rightWallHeight: w.field("rightWallHeight").value });
                 for (let dx = 0; dx < width; dx++) stampRange(x + dx, y - maxDepth + 1, y, "~");
@@ -9900,7 +11478,7 @@ Il2Cpp.perform(() => {
             if (barriers) for (let i = 0; i < barriers.length; i++) {
                 const b = barriers.get(i);
                 const bottom = b.field("bottom").value;
-                const x = bottom.field("m_X").value, y = bottom.field("m_Y").value, height = b.field("height").value;
+                const x = bottom.field("m_X").value, y = bottom.field("m_Y").value + sizeY, height = b.field("height").value;
                 meta.barriers.push({ x, y, height, side: sideLabel(b.field("side").value) });
                 stampRange(x, y, y + height - 1, "B");
             } else { meta.barriersError = "field read as null"; }
@@ -9910,7 +11488,7 @@ Il2Cpp.perform(() => {
             if (gates) for (let i = 0; i < gates.length; i++) {
                 const g = gates.get(i);
                 const bottom = g.field("bottom").value;
-                const x = bottom.field("m_X").value, y = bottom.field("m_Y").value, height = g.field("height").value;
+                const x = bottom.field("m_X").value, y = bottom.field("m_Y").value + sizeY, height = g.field("height").value;
                 meta.gates.push({ x, y, height });
                 stampRange(x, y, y + height - 1, "G");
             } else { meta.gatesError = "field read as null"; }
@@ -10041,7 +11619,7 @@ Il2Cpp.perform(() => {
         const firstOrder = layouts[0].order;
         const measured = partners.filter((p) => p.dist !== null && p.room !== firstOrder);
         const joinCheck = {
-            note: "entrance -> nearest OTHER room's exit (tiles). The first room in the plan is skipped; every other room should be ~0-3.",
+            note: "entrance -> nearest OTHER room's exit (tiles). First plan room excluded. Expected: 0-3.",
             rooms: measured.length,
             within3: measured.filter((p) => p.dist <= 3).length,
             worst: measured.reduce((a, p) => (!a || p.dist > a.dist ? p : a), null),
@@ -10095,23 +11673,26 @@ Il2Cpp.perform(() => {
                     if (found) break;
                 }
             }
-            if (!found) throw new Error("no static 5-arg method with a *WorldPlan* first parameter found in Main - generator signature changed?");
+            if (!found) throw new Error("no static 5-arg method with a *WorldPlan* first parameter found in Main - possible generator signature change");
             const { m, cn } = found;
             wmGenModes();
-            Interceptor.attach(m.virtualAddress, {
-                onEnter(args) {
+            Interceptor.attach(m.virtualAddress, { onEnter(args) {
                     try {
+                        if (ROOM_PLAN.planning) return;
                         WORLD_PLAN.calls++;
                         const holder = new Il2Cpp.Object(args[0]);
                         if (holder.handle.isNull()) return;
-                        const rec = { mode: args[3].toInt32(), seedArg: args[4].toInt32(), worldPtr: ptr(args[2]), t: Date.now(), ref: holder.ref(true) };
+                        const rec = { mode: args[3].toInt32(), seedArg: args[4].toInt32(), worldPtr: ptr(args[2]), t: Date.now(), holder, release: holdObj(holder) };
                         WORLD_PLAN.history.push(rec);
+                        this.rec = rec;
                         WM_ENEMY_PLAN.captured = [];
-                        while (WORLD_PLAN.history.length > WORLD_PLAN_HISTORY_MAX) { try { WORLD_PLAN.history.shift().ref.free(); } catch (e) {} }
+                        while (WORLD_PLAN.history.length > WORLD_PLAN_HISTORY_MAX) { try { WORLD_PLAN.history.shift().release(); } catch (e) {} }
                         dbg(`[worldgen] plan generation started: mode=${wmModeName(rec.mode)} arg4=${rec.seedArg} (captured ${WORLD_PLAN.history.length}/${WORLD_PLAN_HISTORY_MAX})`);
                     } catch (e) {}
-                }
-            });
+                }, onLeave(iterator) {
+                    try { if (this.rec && this.rec.mode !== wmGenModes().WorldBackground && worldAutoOn()) worldWatchPlan(new Il2Cpp.Object(ptr(iterator.toString()))); }
+                    catch (e) { console.log("[world grid] planner watch failed: " + e); }
+                } });
             WORLD_PLAN.installed = true;
             WORLD_PLAN.hookError = null;
             WORLD_PLAN.hookDesc = `${cn}.${m.name}` + (scanned ? " (found by signature scan)" : "");
@@ -10152,7 +11733,7 @@ Il2Cpp.perform(() => {
                 if (enumKeyToInt(field.value) === value) return "raw";
             }
         } catch (e) { }
-        throw new Error("could not write " + klass.name + "." + fieldName + " = " + value);
+        throw new Error("write failed: " + klass.name + "." + fieldName + " = " + value);
     }
     function gildedResolveWorld(arg, PlayMenuManager) {
         if (arg === null || arg === undefined || arg === "" || String(arg).toLowerCase() === "selected") {
@@ -10170,12 +11751,12 @@ Il2Cpp.perform(() => {
         const PlayMenuManager = Main.class("PlayMenuManager");
         const w = gildedResolveWorld(worldArg, PlayMenuManager);
         if (!(w >= 0 && w <= GILDED.maxWorld)) {
-            return { ok: false, error: "world " + w + " has no boost level slot (worlds 0-" + GILDED.maxWorld + " only; world 7 'Coming Soon' is already Gilded natively, -1 is the tutorial)" };
+            return { ok: false, error: "world " + w + " has no boost level slot (worlds 0-" + GILDED.maxWorld + " only; world 7 'Coming Soon' is natively Gilded, -1 is the tutorial)" };
         }
         const level = GILDED.rarity - w;
         const boostLevels = UnlockManager.field("boostLevels").value;
         const completed = UnlockManager.field("completedBoostLevels").value;
-        if (!boostLevels || !completed) return { ok: false, error: "UnlockManager.boostLevels / completedBoostLevels not available yet (open the main menu first)" };
+        if (!boostLevels || !completed) return { ok: false, error: "UnlockManager.boostLevels / completedBoostLevels unavailable (main menu load required)" };
         if (w >= boostLevels.length || w >= completed.length) return { ok: false, error: "boost arrays only have " + boostLevels.length + "/" + completed.length + " entries" };
         const before = { selected: Number(boostLevels.get(w)), completed: Number(completed.get(w)) };
         boostLevels.set(w, level);
@@ -10191,7 +11772,7 @@ Il2Cpp.perform(() => {
             rarity: w + level,
             before, after,
             unlockedRaised: raised,
-            note: "takes effect when the world is (re)entered; the open Boost menu only shows it after reopening"
+            note: "effective on world re-entry; Boost menu requires reopen"
         };
     }
 
@@ -10263,7 +11844,7 @@ Il2Cpp.perform(() => {
             return { ok: true };
         } catch (err) {
             GILDED.button.hookError = String(err);
-            console.log("[-] Boost panel unlock hook FAILED: " + err + " - PlayMenuManager." + GILDED_PLAYMENU_BOOST_PANEL + " was probably renamed (it is the method that calls CustomButton.gbk twice and SetActive on the boostTooltipContainer field)");
+            console.log("[-] Boost panel unlock hook FAILED: " + err + " - PlayMenuManager." + GILDED_PLAYMENU_BOOST_PANEL + " possibly renamed (method calls CustomButton.gbk twice and SetActive on boostTooltipContainer)");
             return { ok: false, error: String(err) };
         }
     }
@@ -10297,7 +11878,7 @@ Il2Cpp.perform(() => {
         if (n) {
             let reset = [];
             try { const bl = Main.class("UnlockManager").field("boostLevels").value; for (let i = 0; bl && i < bl.length; i++) { if (Number(bl.get(i)) > 7) { bl.set(i, 0); reset.push(i); } } } catch (e) {}
-            console.log(`[inferior] found ${n} reader(s) still sign-extending from an earlier agent run -> restored` + (reset.length ? "; reset negative boost selections on worlds " + reset.join(",") : ""));
+            console.log(`[inferior] found ${n} reader(s) still sign-extending from previous agent run; restored` + (reset.length ? "; reset negative boost selections on worlds " + reset.join(",") : ""));
         }
         return n;
     }
@@ -10309,7 +11890,7 @@ Il2Cpp.perform(() => {
         const base = Il2Cpp.module.base;
         const bad = [];
         for (const rva of INFERIOR.siteRvas) { const why = infVerifySite(base.add(rva)); if (why) bad.push("0x" + rva.toString(16) + ": " + why); }
-        if (bad.length) { INFERIOR.error = "site check failed (game updated? re-run boost_recon5): " + bad.join("; "); return { ok: false, error: INFERIOR.error }; }
+        if (bad.length) { INFERIOR.error = "site check failed (possible game update; run boost_recon5): " + bad.join("; "); return { ok: false, error: INFERIOR.error }; }
         let eevM, eesM, grvM, fyvM;
         try {
             eevM = UnlockManager.method("eev", 1); eesM = UnlockManager.method("ees", 1);
@@ -10340,8 +11921,7 @@ Il2Cpp.perform(() => {
             });
             const fzaM = Main.class("EnemyObject").method("fza", 2);
             const nydField = Main.class("ux").field("nyd");
-            INFERIOR.fzaListener = Interceptor.attach(fzaM.virtualAddress, {
-                onEnter(args) {
+            INFERIOR.fzaListener = Interceptor.attach(fzaM.virtualAddress, function (args) {
                     try {
                         if (args[2].toInt32() < 0) {
                             const nyd = enumKeyToInt(nydField.value);
@@ -10350,11 +11930,8 @@ Il2Cpp.perform(() => {
                             if (INFERIOR.fzaRebased === 1 || INFERIOR.fzaRebased === 10 || INFERIOR.fzaRebased === 100) console.log("[inferior] fza rebased for a below-pool tier (nyd=" + nyd + ") x" + INFERIOR.fzaRebased);
                         }
                     } catch (e) {}
-                }
-            });
-            INFERIOR.fyvListener = Interceptor.attach(fyvM.virtualAddress, {
-                onEnter(args) { const l = (args[1].toInt32() << 24) >> 24; if (l < 0) { args[1] = ptr(0); INFERIOR.fyvClamped++; } }
-            });
+                });
+            INFERIOR.fyvListener = Interceptor.attach(fyvM.virtualAddress, function (args) { const l = (args[1].toInt32() << 24) >> 24; if (l < 0) { args[1] = ptr(0); INFERIOR.fyvClamped++; } });
         } catch (e) {
             INFERIOR.error = "apply failed: " + e;
             disableInferiorImpl(true);
@@ -10396,13 +11973,13 @@ Il2Cpp.perform(() => {
         if (level < 0) { const r = enableInferiorImpl(); if (!r.ok) return r; }
         const boostLevels = UnlockManager.field("boostLevels").value;
         const completed = UnlockManager.field("completedBoostLevels").value;
-        if (!boostLevels || !completed) return { ok: false, error: "UnlockManager.boostLevels not available yet (open the main menu first)" };
+        if (!boostLevels || !completed) return { ok: false, error: "UnlockManager.boostLevels unavailable (main menu load required)" };
         const before = Number(boostLevels.get(w));
         boostLevels.set(w, level & 0xff);
         if (level > 0 && Number(completed.get(w)) < level) completed.set(w, level);
         INFERIOR.lastSet = { world: w, rarity, level, before };
         console.log(`[inferior] world ${w}: boost level ${before} -> ${level} (rarity ${w}${level < 0 ? "" : "+"}${level} = ${rarity})`);
-        return { ok: true, world: w, rarity, level, stored: Number(boostLevels.get(w)), note: "applies when the world is (re)entered; Play-menu panel updates after tapping the world again" };
+        return { ok: true, world: w, rarity, level, stored: Number(boostLevels.get(w)), note: "effective on world re-entry; Play-menu panel updates on world reselect" };
     }
 
     function installGildedMenuHook() {
@@ -10441,7 +12018,7 @@ Il2Cpp.perform(() => {
                 onLeave() {
                     if (this.gildedRestore === null || this.gildedRestore === undefined) return;
                     try { gildedWriteStaticEnumByte(UnlockManager, "highestCompletedWorld", this.gildedRestore); }
-                    catch (e) { console.log("[gilded-menu] RESTORE of highestCompletedWorld FAILED (" + e + ") - it stays at 7; turn the switch off and restart the game"); }
+                    catch (e) { console.log("[gilded-menu] RESTORE of highestCompletedWorld FAILED (" + e + ") - value remains 7. Disable the switch and restart the game."); }
                 }
             });
             GILDED.menu.installed = true;
@@ -10451,7 +12028,7 @@ Il2Cpp.perform(() => {
             return { ok: true };
         } catch (err) {
             GILDED.menu.hookError = String(err);
-            console.log("[-] Gilded boost-menu slot hook FAILED: " + err + " - BoostMenuManager." + GILDED_MENU_BUILD_METHOD + " was probably renamed; re-find the public void no-arg method that calls BoostOption.cnz (callers of the 4-arg BoostOption method)");
+            console.log("[-] Gilded boost-menu slot hook FAILED: " + err + " - BoostMenuManager." + GILDED_MENU_BUILD_METHOD + " possibly renamed. Target: public void no-arg method calling BoostOption.cnz");
             return { ok: false, error: String(err) };
         }
     }
@@ -10497,7 +12074,7 @@ Il2Cpp.perform(() => {
                             return this.method(name, argCount).invoke(...args);
                         } catch (e) {
                             COMPENDIUM_GUARD.caughtCount++;
-                            console.log(`[compendium-guard] caught exception in CompendiumManager.${name}() - likely Gilded/tier-7 missing data, suppressed to avoid a full crash: ` + e);
+                            console.log(`[compendium-guard] caught exception in CompendiumManager.${name}() (probable missing tier-7 data), suppressed: ` + e);
                             return fallback;
                         }
                     };
@@ -10633,7 +12210,7 @@ Il2Cpp.perform(() => {
                         } catch (e) {
                             BOOST_TIER_DATA_GUARD.caughtCount++;
                             if (BOOST_TIER_DATA_GUARD.caughtCount <= 20) {
-                                console.log(`[boost-tier-guard] fo.${name}(${args.map(enumKeyToInt).join(",")}) still throwing after the data fix - ` + e);
+                                console.log(`[boost-tier-guard] fo.${name}(${args.map(enumKeyToInt).join(",")}) still throwing after data fix: ` + e);
                             }
                             const substituted = args.slice();
                             substituted[0] = BOOST_TIER.MAGMATIC;
@@ -10650,7 +12227,7 @@ Il2Cpp.perform(() => {
                     console.log(`[boost-tier-guard] could not hook fo.${name}(): ` + e);
                 }
             }
-            if (guarded.length === 0) throw new Error("none of the fo tier-data accessors could be hooked - class 'fo' name likely reshuffled, re-check dump.cs");
+            if (guarded.length === 0) throw new Error("none of the fo tier-data accessors hooked; class fo possibly renamed, verify dump.cs");
             BOOST_TIER_DATA_GUARD.installed = true;
             BOOST_TIER_DATA_GUARD.hookError = null;
             BOOST_TIER_DATA_GUARD.guardedMethods = guarded;
@@ -10687,7 +12264,7 @@ Il2Cpp.perform(() => {
                     const magmaticSprite = dict.method("get_Item", 1).invoke(BOOST_TIER.MAGMATIC);
                     dict.method("set_Item", 2).invoke(BOOST_TIER.GILDED, magmaticSprite);
                     RARITY_SPRITE_FIX.patched = true;
-                    console.log("[+] raritySlotSprites was MISSING Gilded (7) - patched it (cloned Magmatic's sprite). This may be the real efl() crash cause.");
+                    console.log("[+] raritySlotSprites missing index 7; patched with index 6 sprite");
                 }
             }
             RARITY_SPRITE_FIX.installed = true;
@@ -10747,7 +12324,7 @@ Il2Cpp.perform(() => {
             } catch (e) {
                 console.log("[compendium-trace] could not hook nc.eeu(): " + e);
             }
-            if (hooked.length === 0) throw new Error("none of the nc/ne probe methods could be hooked - names likely reshuffled, re-check dump.cs");
+            if (hooked.length === 0) throw new Error("none of the nc/ne probe methods could be hooked - names possibly reshuffled, verify dump.cs");
             COMPENDIUM_TRACE.installed = true;
             COMPENDIUM_TRACE.hookError = null;
             COMPENDIUM_TRACE.hookedMethods = hooked;
@@ -10768,8 +12345,7 @@ Il2Cpp.perform(() => {
             if (!cxaThrowPtr && typeof Module.findExportByName === "function") { try { cxaThrowPtr = Module.findExportByName(null, "__cxa_throw"); } catch (e) {} }
             if (!cxaThrowPtr) { for (const mod of Process.enumerateModules()) { try { const p = mod.findExportByName("__cxa_throw"); if (p) { cxaThrowPtr = p; break; } } catch (e) {} } }
             if (!cxaThrowPtr) throw new Error("__cxa_throw export not found in any loaded module");
-            Interceptor.attach(cxaThrowPtr, {
-                onEnter(args) {
+            Interceptor.attach(cxaThrowPtr, function (args) {
                     try {
                         const thrownPtr = args[0];
                         const typeInfoPtr = args[1];
@@ -10802,8 +12378,7 @@ Il2Cpp.perform(() => {
                     } catch (e) {
                         console.log("[cxa-throw] onEnter error: " + e);
                     }
-                }
-            });
+                });
             CXA_THROW_HOOK.installed = true;
             CXA_THROW_HOOK.error = null;
             console.log("[+] __cxa_throw interceptor ready (native-level, filtered to Il2Cpp* exceptions).");
@@ -10862,7 +12437,7 @@ Il2Cpp.perform(() => {
             console.log(`[crate-trace] ${tag}: no crate-path frames open on T${tid}`);
             return;
         }
-        console.log(`[crate-trace] ${tag}: open crate-path frames on T${tid} (outermost first): ` + st.map((f) => f.label).join(" > "));
+        console.log(`[crate-trace] ${tag}: open crate-path frames, T${tid} (outermost first): ` + st.map((f) => f.label).join(" > "));
     }
     function crateFmtArgs(m, args) {
         const parts = [];
@@ -10951,7 +12526,7 @@ Il2Cpp.perform(() => {
                                 if (at < 0) return;
                                 if (at < st.length - 1) {
                                     const lost = st.slice(at + 1).map((f) => f.label);
-                                    crateTraceLog(`T${Process.getCurrentThreadId()} !! unwound ${lost.length} frame(s) without returning (exception?): ${lost.join(" <- ")}`);
+                                    crateTraceLog(`T${Process.getCurrentThreadId()} !! unwound ${lost.length} frame(s) without return (possible exception): ${lost.join(" <- ")}`);
                                 }
                                 st.length = at;
                                 if (!noisy) crateTraceLog(`T${Process.getCurrentThreadId()} ${"  ".repeat(Math.min(st.length, 30))}< ${label}`);
@@ -10963,7 +12538,7 @@ Il2Cpp.perform(() => {
                     }
                 }
             }
-            if (hooked.length === 0) throw new Error("no crate-path method could be hooked - names likely reshuffled, re-check dump.cs");
+            if (hooked.length === 0) throw new Error("no crate-path method could be hooked - names possibly reshuffled, verify dump.cs");
             CRATE_TRACE.hooked = CRATE_TRACE.hooked.concat(hooked);
             CRATE_TRACE.failed = failed;
             CRATE_TRACE.installed = true;
@@ -10983,7 +12558,7 @@ Il2Cpp.perform(() => {
         try {
             const cls = Main.class("CrateManager");
             const m = cls.methods.find((mm) => mm.name === "cbb" && mm.parameters.length === 4);
-            if (!m) throw new Error("CrateManager.can(4) not found - names may have reshuffled again");
+            if (!m) throw new Error("CrateManager.can(4) not found - names possibly reshuffled");
             if (m.isGeneric || m.virtualAddress.isNull()) throw new Error("CrateManager.can has no native address");
             const redirectedOnThread = new Set();
             Interceptor.attach(m.virtualAddress, {
@@ -11006,7 +12581,7 @@ Il2Cpp.perform(() => {
                     if (!redirectedOnThread.has(tid)) return;
                     redirectedOnThread.delete(tid);
                     try {
-                        if (retval.isNull()) { console.log("[crate-boost-redirect] can() returned null after redirect - nothing to patch"); return; }
+                        if (retval.isNull()) { console.log("[crate-boost-redirect] can() returned null after redirect ; patch skipped"); return; }
                         if (!CRATE_BOOST_REDIRECT.patchBack) {
                             CRATE_BOOST_REDIRECT.patchSkippedCount++;
                             console.log(`[crate-boost-redirect] patch-back disabled - leaving returned ea.jqi as 6 (skip #${CRATE_BOOST_REDIRECT.patchSkippedCount})`);
@@ -11143,7 +12718,7 @@ Il2Cpp.perform(() => {
         const rec = usable[usable.length - 1 - (pick | 0)];
         if (rec) {
             try {
-                const holder = rec.ref.target;
+                const holder = rec.holder;
                 const plan = holder ? wmPlanFromHolder(holder) : null;
                 const roomsArr = plan ? wmPlanRooms(plan) : null;
                 if (roomsArr) return { ok: true, source: "hook", plan, roomsArr, rec };
@@ -11161,7 +12736,7 @@ Il2Cpp.perform(() => {
                 trail.push("field walk: no populated *WorldPlan* field reachable from WorldGenerator");
             } catch (e) { trail.push("field walk: " + e); }
         }
-        return { ok: false, error: "no world plan available yet", generationState: wmGenerationState(), tried: trail };
+        return { ok: false, error: "world plan unavailable", generationState: wmGenerationState(), tried: trail };
     }
     function wmBuildRoomPathIndex() {
         const idx = new Map();
@@ -11197,9 +12772,9 @@ Il2Cpp.perform(() => {
         if (L.tiles.length !== L.sizeX * L.sizeY) L.errors.tiles = `tile count ${L.tiles.length} != ${L.sizeX}x${L.sizeY}`;
         const guarded = (label, fn) => { try { fn(); } catch (e) { L.errors[label] = String(e); } };
         const each = (fieldName, fn) => { const a = room.field(fieldName).value; if (a) for (let i = 0; i < a.length; i++) fn(a.get(i)); };
-        const xy = (vt, f) => { const v = vt.field(f).value; return { x: v.field("m_X").value, y: v.field("m_Y").value }; };
-        guarded("entrance", () => { L.entrance = describeDoorStruct(room.field("entrance").value); });
-        guarded("exits", () => each("exits", (d) => L.exits.push(describeDoorStruct(d))));
+        const xy = (vt, f) => { const v = vt.field(f).value; return { x: v.field("m_X").value, y: v.field("m_Y").value + L.sizeY }; };
+        guarded("entrance", () => { L.entrance = describeDoorStruct(room.field("entrance").value, L.sizeY); });
+        guarded("exits", () => each("exits", (d) => L.exits.push(describeDoorStruct(d, L.sizeY))));
         guarded("platforms", () => each("platforms", (p) => { const l = xy(p, "left"); L.platforms.push({ x: l.x, y: l.y, width: p.field("width").value }); }));
         guarded("hazards", () => each("groundHazards", (h) => { const l = xy(h, "left"); L.hazards.push({ x: l.x, y: l.y, width: h.field("width").value }); }));
         guarded("water", () => each("water", (w) => { const l = xy(w, "left"); L.water.push({ x: l.x, y: l.y, width: w.field("width").value, maxDepth: w.field("maxDepth").value }); }));
@@ -11225,7 +12800,7 @@ Il2Cpp.perform(() => {
             if (!cache.has(key)) {
                 const layout = wmReadRoomLayout(room);
                 layout.path = pathIndex.get(key) || `?/${tryGetObjectName(room) || key}`;
-                if (!pathIndex.has(key)) warnings.push(`plan entry ${i}: room instance is not in RoomManager.rooms (cloned?) - labelled by name`);
+                if (!pathIndex.has(key)) warnings.push(`plan entry ${i}: room instance is not in RoomManager.rooms (possible clone); labelled by name`);
                 cache.set(key, layout);
             }
             const base = cache.get(key);
@@ -11235,7 +12810,7 @@ Il2Cpp.perform(() => {
             const x0 = pos.field("x").value, y0 = pos.field("y").value;
             const bw = bsz.field("x").value, bh = bsz.field("y").value;
             if (bw !== base.sizeX || bh !== base.sizeY) {
-                warnings.push(`plan entry ${i} (${base.path}): RoomPlan.bounds is ${bw}x${bh} but the room is ${base.sizeX}x${base.sizeY} - placement may be off`);
+                warnings.push(`plan entry ${i} (${base.path}): RoomPlan.bounds is ${bw}x${bh} but the room is ${base.sizeX}x${base.sizeY} ; placement may be inaccurate`);
             }
             layouts.push(Object.assign({}, base, {
                 order: i, flipped, x0, y0, offset: `${off.field("x").value},${off.field("y").value}`
@@ -11313,16 +12888,6 @@ Il2Cpp.perform(() => {
             ascii: composed.ascii
         };
     }
-    const WM_PA_TYPE = { water: "WorldGenerator.pd", platform: "WorldGenerator.pc", floating: "WorldGenerator.pg",
-        liquid: "WorldGenerator.ph", trigger: "WorldGenerator.pf", barrierOrGate1: "WorldGenerator.pi",
-        barrierOrGate2: "WorldGenerator.pj", unknownA: "WorldGenerator.pb", unknownB: "WorldGenerator.pe", zone: "WorldGenerator.oz" };
-    function wmFindListField(obj, typeSubstr) {
-        for (const f of obj.class.fields) {
-            if (f.isStatic) continue;
-            if (f.type.name.indexOf(typeSubstr) >= 0) { try { return obj.field(f.name).value; } catch (e) { return null; } }
-        }
-        return null;
-    }
     function wmListToArr(v) {
         if (!v) return [];
         try {
@@ -11334,42 +12899,37 @@ Il2Cpp.perform(() => {
     }
     const wmI2 = (v) => ({ x: v.field("x").value, y: v.field("y").value });
     const wmV2 = (v) => { try { return { x: v.field("m_X").value, y: v.field("m_Y").value }; } catch (e) { return { x: v.field("x").value, y: v.field("y").value }; } };
-    function wmReadWater(pd) {
-        const pos = wmI2(pd.field("lwx").value), width = pd.field("lwy").value;
-        const curve = wmListToArr(pd.field("lwz").value).map((t) => { try { return `${t.field("Item1").value.toFixed(2)}@${t.field("Item2").value}`; } catch (e) { return "?"; } });
-        return { x: pos.x, y: pos.y, width, columns: curve.length, curve: curve.slice(0, 8), flags: [pd.field("lxa").value, pd.field("lxb").value, pd.field("lxc").value] };
-    }
-    function wmReadSimple3(o, fieldNames) {
-        const pos = wmI2(o.field(fieldNames[0]).value);
-        return { x: pos.x, y: pos.y, b: o.field(fieldNames[1]).value, flag: o.field(fieldNames[2]).value };
-    }
-    function wmReadZone(o, fieldNames) {
-        const a = wmV2(o.field(fieldNames[0]).value), b = wmV2(o.field(fieldNames[1]).value);
-        return { ax: a.x, ay: a.y, bx: b.x, by: b.y };
-    }
+    const wmFields = (o) => o.class.fields.filter((f) => !f.isStatic).map((f) => o.field(f.name).value);
+    const wmXY = (v) => ({ x: v.field("x").value, y: v.field("y").value });
+    const WM_SECTOR_LISTS = [
+        ["hazards", (v) => ({ ...wmXY(v[0]), width: v[1], flipped: v[2] })],
+        ["water", (v) => ({ ...wmXY(v[0]), width: v[1], maxDepth: v[2], flipped: v[3], leftWall: v[4], rightWall: v[5] })],
+        ["platforms", (v) => ({ ...wmXY(v[0]), width: v[1], supports: wmListToArr(v[2]).length, connectingLeft: v[3], connectingRight: v[4], isBreakable: v[5] })],
+        ["floating", (v) => ({ ...wmXY(v[6].get(0)), type: enumKeyToInt(v[0]), count: v[1], speed: v[2], points: v[6].length })],
+        ["liquid", (v) => ({ ...wmXY(v[1]), type: enumKeyToInt(v[0]) })],
+        ["repellents", (v) => ({ ...wmXY(v[0]), b: wmXY(v[1]) })],
+        ["triggers", (v) => ({ ...wmXY(v[1]), type: enumKeyToInt(v[0]), b: wmXY(v[2]) })],
+        ["breakables", (v) => ({ ...wmXY(v[0]), width: v[1], flipped: v[2] })],
+        ["guidedFalls", (v) => ({ ...wmXY(v[0]), b: wmXY(v[1]) })],
+        ["barriers", (v) => ({ ...wmXY(v[0]), height: v[1], flipped: v[2] })]
+    ];
     function wmReadSectorPlans(plan) {
         const sectors = plan.field("sectorBlocksPlans").value;
         if (!sectors) return { ok: false, error: "sectorBlocksPlans is null" };
-        const out = { water: [], platforms: [], floating: [], liquid: [], triggers: [], barrierOrGateA: [], barrierOrGateB: [], unknownA: [], unknownB: [], zones: [] };
+        const out = {}, errors = {};
+        for (const [name] of WM_SECTOR_LISTS) out[name] = [];
         for (let s = 0; s < sectors.length; s++) {
-            const pa = sectors.get(s);
-            if (!pa || pa.handle.isNull()) continue;
-            const push = (bucket, typeSubstr, reader) => {
-                const list = wmFindListField(pa, typeSubstr);
-                for (const item of wmListToArr(list)) { try { const r = reader(item); r.sector = s; out[bucket].push(r); } catch (e) {} }
-            };
-            push("water", WM_PA_TYPE.water, (o) => wmReadWater(o));
-            push("platforms", WM_PA_TYPE.platform, (o) => { const p = wmI2(o.field("lwr").value); return { x: p.x, y: p.y }; });
-            push("floating", WM_PA_TYPE.floating, (o) => { const p = o.field("lxn").value; return { x: p.field("x").value, y: p.field("y").value, count: o.field("lxj").value }; });
-            push("liquid", WM_PA_TYPE.liquid, (o) => { const p = wmV2(o.field("lxq").value); return { x: p.x, y: p.y }; });
-            push("triggers", WM_PA_TYPE.trigger, (o) => { const c = o.field("lxh").value; return { x: c.field("x").value, y: c.field("y").value }; });
-            push("barrierOrGateA", WM_PA_TYPE.barrierOrGate1, (o) => wmReadSimple3(o, ["lxr", "lxs", "lxt"]));
-            push("barrierOrGateB", WM_PA_TYPE.barrierOrGate2, (o) => wmReadSimple3(o, ["lxu", "lxv", "lxw"]));
-            push("unknownA", WM_PA_TYPE.unknownA, (o) => wmReadSimple3(o, ["lwo", "lwp", "lwq"]));
-            push("unknownB", WM_PA_TYPE.unknownB, (o) => wmReadZone(o, ["lxd", "lxe"]));
-            push("zones", WM_PA_TYPE.zone, (o) => wmReadZone(o, ["lwc", "lwd"]));
+            const sector = sectors.get(s);
+            if (!sector || sector.handle.isNull()) continue;
+            const lists = wmFields(sector);
+            if (lists.length !== WM_SECTOR_LISTS.length) return { ok: false, error: `sector plan has ${lists.length} lists, expected ${WM_SECTOR_LISTS.length} - the game's layout changed` };
+            WM_SECTOR_LISTS.forEach(([name, read], n) => {
+                for (const item of wmListToArr(lists[n])) {
+                    try { const r = read(wmFields(item)); r.sector = s; out[name].push(r); } catch (e) { errors[name] = String(e); }
+                }
+            });
         }
-        return { ok: true, sectors: sectors.length, ...out };
+        return { ok: true, sectors: sectors.length, errors: Object.keys(errors).length ? errors : undefined, ...out };
     }
     function wmReadGatePlans(plan) {
         const list = plan.field("gatePlans").value;
@@ -11440,23 +13000,18 @@ Il2Cpp.perform(() => {
         if (k === "enemies") {
             return { ok: true, source: found.source, count: WM_ENEMY_PLAN.captured.length, enemies: WM_ENEMY_PLAN.captured,
                 note: WM_ENEMY_PLAN.installed ? undefined : `enemy-plan hook not installed: ${WM_ENEMY_PLAN.hookError}`,
-                hint: WM_ENEMY_PLAN.captured.length ? undefined : "empty until AFTER this generation's enemy-generating step runs (attach, start a run, wait a few seconds, then call again) - gate-guard enemies are under 'gates', not here" };
+                hint: WM_ENEMY_PLAN.captured.length ? undefined : "empty until enemy generation completes (attach, start run, retry). Gate guards are listed under gates." };
         }
         if (k === "water") { const r = wmReadSectorPlans(plan); return { ok: r.ok, source: found.source, sectors: r.sectors, count: r.water ? r.water.length : 0, water: r.water, error: r.error }; }
         if (k === "gates") { return { ok: true, source: found.source, gates: wmReadGatePlans(plan) }; }
         if (k === "decorations") { const r = wmReadDecorationPlans(plan); return { ok: r.ok, source: found.source, ...r }; }
-        if (k === "raw") { const r = wmReadSectorPlans(plan); return { ok: r.ok, source: found.source, error: r.error, sectors: r.sectors,
-            platforms: r.platforms, floating: r.floating, liquid: r.liquid, triggers: r.triggers,
-            barrierOrGateA: r.barrierOrGateA, barrierOrGateB: r.barrierOrGateB,
-            unknownA_pb: r.unknownA, unknownB_pe: r.unknownB, zones_oz: r.zones,
-            note: "barrierOrGateA/B, unknownA/B and zones are unconfirmed - see the comment above wmReadSectorPlans in agent.js" }; }
+        if (k === "raw") return { source: found.source, ...wmReadSectorPlans(plan) };
         const water = wmReadSectorPlans(plan), gates = wmReadGatePlans(plan), deco = wmReadDecorationPlans(plan);
         return { ok: true, source: found.source, water: water.ok ? water.water.length : `error: ${water.error}`,
             gates: gates.length, gateGuards: gates.reduce((n, g) => n + (g.guards ? g.guards.length : 0), 0),
             decorations: deco.ok ? deco.total : `error: ${deco.error}`, plannedEnemies: WM_ENEMY_PLAN.captured.length,
-            plannedEnemyHint: WM_ENEMY_PLAN.captured.length ? undefined : "call again after the enemy-generating step runs, or check the enemy-plan hook installed cleanly",
-            floating: water.ok ? water.floating.length : null, liquid: water.ok ? water.liquid.length : null,
-            triggers: water.ok ? water.triggers.length : null, platforms: water.ok ? water.platforms.length : null };
+            plannedEnemyHint: WM_ENEMY_PLAN.captured.length ? undefined : "retry after enemy generation, or verify enemy-plan hook installation",
+            blocks: water.ok ? Object.fromEntries(WM_SECTOR_LISTS.map(([n]) => [n, water[n].length])) : null };
     }
     function parseAsciiEditText(text) {
         const raw = String(text || "").replace(/\r\n/g, "\n");
@@ -11556,7 +13111,7 @@ Il2Cpp.perform(() => {
             };
             const readDoor = (vt) => {
                 const b = vt.field("bottom").value;
-                return { x: b.field("m_X").value, y: b.field("m_Y").value, height: vt.field("height").value, vt };
+                return { x: b.field("m_X").value, y: b.field("m_Y").value + oldSizeY, height: vt.field("height").value, side: vt.field("side").value, vt };
             };
             const same = (d, r) => d.x === r.x && Math.abs(d.y - r.y) <= 1 && Math.abs(d.height - r.height) <= 1;
             const oldEntrance = readDoor(room.field("entrance").value);
@@ -11570,18 +13125,20 @@ Il2Cpp.perform(() => {
             const keptExits = [], droppedExits = [];
             for (const d of oldExits) {
                 const idx = doorRuns.findIndex((r, n) => !used.has(n) && same(d, r));
-                if (idx >= 0) { used.add(idx); keptExits.push(d.vt); } else droppedExits.push({ x: d.x, y: d.y, height: d.height });
+                if (idx >= 0) { used.add(idx); keptExits.push(d); } else droppedExits.push({ x: d.x, y: d.y, height: d.height });
             }
             const freshRuns = doorRuns.filter((r, n) => !used.has(n));
             report.doors.entrance = { x: oldEntrance.x, y: oldEntrance.y, height: oldEntrance.height, kept: true };
-            if (freshRuns.length === 0 && droppedExits.length === 0) {
+            if (!resized && freshRuns.length === 0 && droppedExits.length === 0) {
                 report.doors.unchanged = true;
                 return;
             }
-            const exitStructs = keptExits.slice();
+            const rebuild = (d) => makeDoorStruct(d.x, d.y - sizeY, d.height, d.side);
+            if (resized) room.field("entrance").value = rebuild(oldEntrance);
+            const exitStructs = keptExits.map(rebuild);
             freshRuns.forEach((r, n) => {
                 const s = sideFor("exit" + n, r.x);
-                exitStructs.push(makeDoorStruct(r.x, r.y, r.height, s));
+                exitStructs.push(makeDoorStruct(r.x, r.y - sizeY, r.height, s));
                 report.doors.exits.push({ x: r.x, y: r.y, height: r.height, side: sideLabel(s), added: true });
             });
             room.field("exits").value = Il2Cpp.array(DoorClass, exitStructs);
@@ -11597,7 +13154,7 @@ Il2Cpp.perform(() => {
                     const lf = p.field("left").value;
                     let dep = [];
                     try { const da = p.field("depth").value; for (let k = 0; da && k < da.length; k++) dep.push(da.get(k)); } catch (e) {}
-                    old.push({ x: lf.field("m_X").value, y: lf.field("m_Y").value, width: p.field("width").value, depth: dep,
+                    old.push({ x: lf.field("m_X").value, y: lf.field("m_Y").value + oldSizeY, width: p.field("width").value, depth: dep,
                         cl: p.field("connectingLeft").value, cr: p.field("connectingRight").value, br: p.field("isBreakable").value });
                 }
             } catch (e) { report.errors.platformsRead = String(e); }
@@ -11616,7 +13173,7 @@ Il2Cpp.perform(() => {
                     depths.push(d);
                 }
                 return makeValueStruct(PlatformMarkerClass, {
-                    left: makeVector2Int(r.x, r.y), width: r.width, depth: Il2Cpp.array(IntClass, depths),
+                    left: makeVector2Int(r.x, r.y - sizeY), width: r.width, depth: Il2Cpp.array(IntClass, depths),
                     connectingLeft: match ? !!match.cl : false, connectingRight: match ? !!match.cr : false, isBreakable: match ? !!match.br : false
                 });
             });
@@ -11626,7 +13183,7 @@ Il2Cpp.perform(() => {
         const hazardRuns = extractHorizontalRuns(grid, sizeX, sizeY, "H");
         if (hazardRuns.length > 0) guarded("hazards", () => {
             const structs = hazardRuns.map((r) => makeValueStruct(GroundHazardMarkerClass, {
-                left: makeVector2Int(r.x, r.y), width: r.width
+                left: makeVector2Int(r.x, r.y - sizeY), width: r.width
             }));
             room.field("groundHazards").value = Il2Cpp.array(GroundHazardMarkerClass, structs);
             report.hazards = structs.length;
@@ -11634,7 +13191,7 @@ Il2Cpp.perform(() => {
         const waterRuns = extractHorizontalRuns(grid, sizeX, sizeY, "~");
         if (waterRuns.length > 0) guarded("water", () => {
             const structs = waterRuns.map((r) => makeValueStruct(WaterMarkerClass, {
-                left: makeVector2Int(r.x, r.y), width: r.width, maxDepth: 1, leftWallHeight: 0, rightWallHeight: 0
+                left: makeVector2Int(r.x, r.y - sizeY), width: r.width, maxDepth: 1, leftWallHeight: 0, rightWallHeight: 0
             }));
             room.field("water").value = Il2Cpp.array(WaterMarkerClass, structs);
             report.water = structs.length;
@@ -11642,7 +13199,7 @@ Il2Cpp.perform(() => {
         const barrierRuns = extractVerticalRuns(grid, sizeX, sizeY, "B");
         if (barrierRuns.length > 0) guarded("barriers", () => {
             const structs = barrierRuns.map((r) => makeValueStruct(BarrierMarkerClass, {
-                bottom: makeVector2Int(r.x, r.y), height: r.height, side: makeSide(r.x < sizeX / 2 ? SIDE.L : SIDE.R)
+                bottom: makeVector2Int(r.x, r.y - sizeY), height: r.height, side: makeSide(r.x < sizeX / 2 ? SIDE.L : SIDE.R)
             }));
             room.field("barriers").value = Il2Cpp.array(BarrierMarkerClass, structs);
             report.barriers = structs.length;
@@ -11650,7 +13207,7 @@ Il2Cpp.perform(() => {
         const gateRuns = extractVerticalRuns(grid, sizeX, sizeY, "G");
         if (gateRuns.length > 0) guarded("gates", () => {
             const structs = gateRuns.map((r) => makeValueStruct(GateMarkerClass, {
-                bottom: makeVector2Int(r.x, r.y), height: r.height
+                bottom: makeVector2Int(r.x, r.y - sizeY), height: r.height
             }));
             room.field("gates").value = Il2Cpp.array(GateMarkerClass, structs);
             try { room.field("hasGate").value = true; } catch (e) {}
@@ -11676,10 +13233,11 @@ Il2Cpp.perform(() => {
         if (error) return { ok: false, error };
         const qpSide = sideFromLabel(side);
         if (qpSide === undefined) return { ok: false, error: `side must be L or R, got "${side}"` };
-        const doorVT = makeDoorStruct(x, y, height, qpSide);
+        const top = markerTop(room);
+        const doorVT = makeDoorStruct(x, y - top, height, qpSide);
         if (which === "entrance") {
             room.field("entrance").value = doorVT;
-            return { ok: true, path: `${worldName}/${index}`, which, door: describeDoorStruct(doorVT) };
+            return { ok: true, path: `${worldName}/${index}`, which, door: describeDoorStruct(doorVT, top) };
         }
         const exitMatch = /^exit:?(\d+)$/i.exec(String(which).trim());
         if (which === "exit:new" || which === "new") {
@@ -11688,16 +13246,1324 @@ Il2Cpp.perform(() => {
             if (exits) for (let i = 0; i < exits.length; i++) existing.push(exits.get(i));
             existing.push(doorVT);
             room.field("exits").value = Il2Cpp.array(DoorClass, existing);
-            return { ok: true, path: `${worldName}/${index}`, which: `exit:${existing.length - 1}`, door: describeDoorStruct(doorVT) };
+            return { ok: true, path: `${worldName}/${index}`, which: `exit:${existing.length - 1}`, door: describeDoorStruct(doorVT, top) };
         }
         if (exitMatch) {
             const idx = parseInt(exitMatch[1], 10);
             const exits = room.field("exits").value;
             if (!exits || idx < 0 || idx >= exits.length) return { ok: false, error: `exit index ${idx} out of range` };
             exits.set(idx, doorVT);
-            return { ok: true, path: `${worldName}/${index}`, which: `exit:${idx}`, door: describeDoorStruct(doorVT) };
+            return { ok: true, path: `${worldName}/${index}`, which: `exit:${idx}`, door: describeDoorStruct(doorVT, top) };
         }
         return { ok: false, error: `which must be "entrance", "exit:<N>", or "exit:new", got "${which}"` };
+    }
+    const ROOM_OBJECTS = [["float", "floatingPlatforms", "FloatingPlatformMarker"], ["liquidp", "liquidPlatforms", "LiquidPlatformMarker"],
+        ["repel", "enemyRepellents", "EnemyRepellentMarker"], ["trigger", "playerTriggers", "PlayerTriggerMarker"], ["fall", "guidedFalls", "GuidedFallMarker"]];
+    function readRoomObjects(room) {
+        const out = [], xy = (v) => [v.field("x").value, v.field("y").value];
+        const top = markerTop(room), at = (v) => [v.field("x").value, v.field("y").value + top];
+        for (const [k, field] of ROOM_OBJECTS) {
+            const a = room.field(field).value;
+            for (let i = 0; a && i < a.length; i++) {
+                const s = a.get(i), get = (n) => s.field(n).value;
+                const type = k === "float" || k === "liquidp" || k === "trigger" ? enumKeyToInt(get("type")) : 0;
+                if (k === "float") {
+                    const pos = get("positions"), pts = [], size = xy(get("size"));
+                    for (let j = 0; pos && j < pos.length; j++) pts.push(at(pos.get(j)));
+                    out.push({ k, type, w: size[0], h: size[1], pts, count: get("count"), speed: get("speed"), easing: get("easing"), timeOffset: get("timeOffset") });
+                } else if (k === "liquidp") out.push({ k, type, w: 0, h: 0, pts: [at(get("position"))] });
+                else { const size = xy(get("size")); out.push({ k, type, w: size[0], h: size[1], pts: [at(get("center"))] }); }
+            }
+        }
+        return out;
+    }
+    function makeRoomObjects(klass, list, top) {
+        const Vec2 = WorldGenCoreImage.class("UnityEngine.Vector2");
+        const vec = (p) => makeValueStruct(Vec2, { x: Number(p[0]), y: Number(p[1]) });
+        const at = (p) => vec([p[0], p[1] - top]);
+        return list.map((o) => {
+            const values = {};
+            if (o.k === "float" || o.k === "liquidp" || o.k === "trigger") {
+                values.type = makeValueStruct(klass.field("type").type.class, { value__: Math.trunc(o.type) });
+            }
+            if (o.k === "liquidp") values.position = at(o.pts[0]);
+            else values.size = vec([o.w, o.h]);
+            if (o.k === "float") {
+                Object.assign(values, { count: Math.trunc(o.count), speed: Number(o.speed), easing: Number(o.easing), timeOffset: Number(o.timeOffset),
+                    positions: pinObj(Il2Cpp.array(Vec2, o.pts.map(at))) });
+            } else if (o.k !== "liquidp") values.center = at(o.pts[0]);
+            return makeValueStruct(klass, values);
+        });
+    }
+    let loggedRoomThread = false;
+    function il2cppAttached(fn) {
+        const known = Il2Cpp.currentThread;
+        if (!loggedRoomThread) { loggedRoomThread = true; console.log(`[room import] calling thread ${known ? "was already attached" : "was NOT attached to il2cpp, attaching for each write"}`); }
+        if (known) return fn();
+        const thread = Il2Cpp.domain.attach();
+        try { return fn(); } finally { thread.detach(); }
+    }
+    const ROOM_PINS = new Map();
+    function setRoomPinImpl(pathStr, on) {
+        ensureWorldGenClasses();
+        const found = findRoomByPath(pathStr);
+        if (found.error) return { ok: false, error: found.error };
+        if (ROOM_PLAN.busy) return { ok: false, error: "room dump in progress" };
+        const room = found.room, path = `${found.worldName}/${found.index}`;
+        if (on && (room.field("isBackground").value || room.field("isTutorial").value)) return { ok: false, error: "background and tutorial rooms are not part of level plans" };
+        if (on && !ROOM_PINS.has(path)) {
+            ROOM_PINS.set(path, { weight: room.field("weight").value, prioritized: room.field("prioritized").value, minSectorsFromEnd: room.field("minSectorsFromEnd").value });
+            room.field("prioritized").value = true;
+            room.field("weight").value = 1e9;
+            room.field("minSectorsFromEnd").value = 0;
+            WG_LOG.edited.add(path);
+        } else if (!on && ROOM_PINS.has(path)) {
+            const saved = ROOM_PINS.get(path);
+            for (const k in saved) room.field(k).value = saved[k];
+            ROOM_PINS.delete(path);
+        }
+        return { ok: true, path, pinned: ROOM_PINS.has(path), allPinned: [...ROOM_PINS.keys()] };
+    }
+    function getRoomDataImpl(pathStr) {
+        const dump = dumpRoomAsciiImpl(pathStr);
+        if (!dump.ok) return dump;
+        const meta = dump.meta, w = meta.sizeX, h = meta.sizeY;
+        for (const k of ["entranceError", "exitsError", "platformsError", "hazardsError", "waterError", "barriersError", "gatesError"]) {
+            if (meta[k]) return { ok: false, error: `${k}: ${meta[k]} - refusing to edit a partly read room` };
+        }
+        const tiles = findRoomByPath(pathStr).room.field("tiles").value;
+        const t = [], m = new Array(w * h).fill(0);
+        for (let i = 0; i < w * h; i++) t.push(i < tiles.length ? enumKeyToInt(tiles.get(i)) : 0);
+        const mark = (x, y, bit) => { if (x >= 0 && x < w && y >= 0 && y < h) m[y * w + x] |= bit; };
+        const tall = (d, bit) => { for (let k = 0; k < d.height; k++) mark(d.x, d.y + k, bit); };
+        const wide = (d, bit) => { for (let k = 0; k < d.width; k++) mark(d.x + k, d.y, bit); };
+        if (meta.entrance) tall(meta.entrance, 1);
+        meta.exits.forEach((d) => tall(d, 1));
+        meta.platforms.forEach((d) => wide(d, d.isBreakable ? 64 : 2));
+        meta.hazards.forEach((d) => wide(d, 4));
+        meta.water.forEach((d) => { for (let k = 0; k < d.maxDepth; k++) wide({ x: d.x, y: d.y - k, width: d.width }, 8); });
+        meta.barriers.forEach((d) => tall(d, 16));
+        meta.gates.forEach((d) => tall(d, 32));
+        const o = readRoomObjects(findRoomByPath(pathStr).room);
+        return { ok: true, path: dump.path, w, h, t, m, o, meta, pinned: ROOM_PINS.has(dump.path) };
+    }
+    function setRoomDataImpl(pathStr, json) {
+        const data = JSON.parse(json), w = data.w, h = data.h;
+        if (!(w > 0 && h > 0) || data.t.length !== w * h || data.m.length !== w * h * 2) return { ok: false, error: "bad room data size" };
+        const cur = getRoomDataImpl(pathStr);
+        if (!cur.ok) return cur;
+        const { room } = findRoomByPath(pathStr);
+        const meta = cur.meta;
+        const m = [];
+        for (let i = 0; i < w * h; i++) m.push(parseInt(data.m.substr(i * 2, 2), 16));
+        const resized = cur.w !== w || cur.h !== h;
+        const changed = (bit) => resized || m.some((v, i) => (v & bit) !== (cur.m[i] & bit));
+        const grid = (bit) => {
+            const g = [];
+            for (let y = 0; y < h; y++) g.push(m.slice(y * w, y * w + w).map((v) => (v & bit) ? "#" : "."));
+            return g;
+        };
+        const overlap = (r, o, ow, oh) => r.x < o.x + ow && o.x < r.x + (r.width || 1) && r.y < o.y + oh && o.y < r.y + (r.height || 1);
+        const sideAt = (x) => x < w / 2 ? SIDE.L : SIDE.R;
+        const sideOf = (old, x) => old ? sideFromLabel(old.side) ?? sideAt(x) : sideAt(x);
+        const written = [];
+        let warning = null;
+        const write = (field, klass, structs) => { room.field(field).value = pinObj(Il2Cpp.array(klass, structs)); written.push(field); };
+
+        const tileStructs = [];
+        for (let i = 0; i < w * h; i++) tileStructs.push(makeValueStruct(TileEnumClass, { value__: Number(data.t[i]) }));
+        write("tiles", TileEnumClass, tileStructs);
+        const size = room.field("bounds").value.field("size").value;
+        size.field("x").value = w;
+        size.field("y").value = h;
+
+        if (changed(1)) {
+            const runs = extractVerticalRuns(grid(1), w, h, "#");
+            const old = meta.entrance;
+            if (!runs.length) {
+                warning = "no door painted; doors unchanged";
+            } else {
+                const dist = (r) => old && overlap(r, old, 1, old.height) ? -1 : Math.abs(r.x - (old ? old.x : 0)) + Math.abs(r.y - (old ? old.y : 0));
+                const entrance = runs.reduce((a, b) => dist(b) < dist(a) ? b : a);
+                room.field("entrance").value = makeDoorStruct(entrance.x, entrance.y - h, entrance.height, sideOf(old, entrance.x));
+                write("exits", DoorClass, runs.filter((r) => r !== entrance).map((r) =>
+                    makeDoorStruct(r.x, r.y - h, r.height, sideOf(meta.exits.find((o) => overlap(r, o, 1, o.height)), r.x))));
+            }
+        }
+        if (changed(2) || changed(64)) {
+            const oldDepth = [];
+            const arr = room.field("platforms").value;
+            for (let i = 0; arr && i < arr.length; i++) {
+                const da = arr.get(i).field("depth").value, d = [];
+                for (let k = 0; da && k < da.length; k++) d.push(da.get(k));
+                oldDepth.push(d);
+            }
+            const all = [].concat(...oldDepth).sort((a, b) => a - b);
+            const typical = all.length ? all[Math.floor(all.length / 2)] : 1;
+            const IntClass = Il2Cpp.corlib.class("System.Int32");
+            const platformRuns = (bit) => extractHorizontalRuns(grid(bit), w, h, "#").map((r) => Object.assign(r, { breakable: bit === 64 }));
+            write("platforms", PlatformMarkerClass, platformRuns(2).concat(platformRuns(64)).map((r) => {
+                const n = meta.platforms.findIndex((o) => overlap(r, o, o.width, 1));
+                const o = meta.platforms[n] || (data.p || []).find((q) => overlap(r, q, q.width, 1));
+                const depth = [];
+                for (let k = 0; k < r.width; k++) depth.push(n >= 0 && oldDepth[n].length ? oldDepth[n][Math.max(0, Math.min(oldDepth[n].length - 1, r.x + k - o.x))] : typical);
+                return makeValueStruct(PlatformMarkerClass, {
+                    left: makeVector2Int(r.x, r.y - h), width: r.width, depth: pinObj(Il2Cpp.array(IntClass, depth)),
+                    connectingLeft: o ? !!o.connectingLeft : false, connectingRight: o ? !!o.connectingRight : false, isBreakable: r.breakable
+                });
+            }));
+        }
+        if (changed(4)) {
+            write("groundHazards", GroundHazardMarkerClass, extractHorizontalRuns(grid(4), w, h, "#").map((r) =>
+                makeValueStruct(GroundHazardMarkerClass, { left: makeVector2Int(r.x, r.y - h), width: r.width })));
+        }
+        if (changed(8)) {
+            const g = grid(8);
+            const top = g.map((row, y) => row.map((c, x) => c === "#" && !(y + 1 < h && g[y + 1][x] === "#") ? "#" : "."));
+            write("water", WaterMarkerClass, extractHorizontalRuns(top, w, h, "#").map((r) => {
+                let depth = 1;
+                for (let k = 0; k < r.width; k++) {
+                    let d = 1;
+                    while (r.y - d >= 0 && g[r.y - d][r.x + k] === "#") d++;
+                    depth = Math.max(depth, d);
+                }
+                const o = meta.water.find((p) => p.y === r.y && overlap(r, p, p.width, 1));
+                return makeValueStruct(WaterMarkerClass, { left: makeVector2Int(r.x, r.y - h), width: r.width, maxDepth: depth,
+                    leftWallHeight: o ? o.leftWallHeight : 0, rightWallHeight: o ? o.rightWallHeight : 0 });
+            }));
+        }
+        if (changed(16)) {
+            write("barriers", BarrierMarkerClass, extractVerticalRuns(grid(16), w, h, "#").map((r) =>
+                makeValueStruct(BarrierMarkerClass, { bottom: makeVector2Int(r.x, r.y - h), height: r.height,
+                    side: makeSide(sideOf(meta.barriers.find((o) => overlap(r, o, 1, o.height)), r.x)) })));
+        }
+        if (changed(32)) {
+            const runs = extractVerticalRuns(grid(32), w, h, "#");
+            write("gates", GateMarkerClass, runs.map((r) => makeValueStruct(GateMarkerClass, { bottom: makeVector2Int(r.x, r.y - h), height: r.height })));
+            room.field("hasGate").value = runs.length > 0;
+        }
+        if (data.o) {
+            for (const [k, field, struct] of ROOM_OBJECTS) {
+                const list = data.o.filter((o) => o.k === k);
+                if (!resized && JSON.stringify(list) === JSON.stringify(cur.o.filter((o) => o.k === k))) continue;
+                const klass = Main.class(struct);
+                write(field, klass, makeRoomObjects(klass, list, h));
+            }
+        }
+        return { ok: true, path: cur.path, sizeX: w, sizeY: h, written, warning };
+    }
+    const ROOM_PLAN = { busy: false, planning: false, status: { state: "idle" }, last: {} };
+    const ROOM_DUMP_DIR = "/sdcard/Documents/corebound/rooms";
+    const ROOM_PLAN_ATTEMPTS = 8, ROOM_PLAN_TIMEOUT_MS = 60000;
+    const unityAlive = (o) => !!o && !o.handle.isNull() && WorldGenCoreImage.class("UnityEngine.Object").method("op_Implicit").invoke(o);
+    const round3 = (n) => Math.round(n * 1000) / 1000;
+    function plainValue(v, depth) {
+        if (v === null || v === undefined) return null;
+        if (typeof v === "number") return Number.isInteger(v) ? v : round3(v);
+        if (typeof v === "boolean" || typeof v === "string") return v;
+        if (typeof v === "bigint") return Number(v);
+        if (v instanceof Il2Cpp.String) return v.content;
+        if (v instanceof Il2Cpp.Array) { const a = []; for (let i = 0; i < v.length; i++) a.push(plainValue(v.get(i), depth)); return a; }
+        if (v instanceof Il2Cpp.Object) return v.handle.isNull() ? null : (tryGetObjectName(v) || v.class.name);
+        if (v.type && v.type.class.isEnum) return enumKeyToInt(v);
+        const klass = v.type.class, out = {};
+        for (const f of klass.fields) if (!f.isStatic && depth < 3) out[f.name] = plainValue(v.field(f.name).value, depth + 1);
+        const keys = Object.keys(out);
+        return keys.length === 2 && keys[0] === "x" && keys[1] === "y" ? [out.x, out.y] : out;
+    }
+    function roomPlanWorld(worldValue) {
+        for (const { key, value } of dictEntries(RoomManagerClass.field("worlds").value)) if (enumKeyToInt(key) === worldValue) return value;
+        return null;
+    }
+    const ROOM_PLAN_STATICS = ["currentSectorCount", "spawnPosition", "playingIntroCutscene", "cameraStartPosition"];
+    function roomPlanPrepare(room) {
+        const wg = Main.class("WorldGenerator");
+        const statics = ROOM_PLAN_STATICS.map((n) => {
+            const v = wg.field(n).value;
+            return [n, v instanceof Il2Cpp.ValueType ? makeValueStruct(v.type.class, { x: v.field("x").value, y: v.field("y").value }) : v];
+        });
+        const saved = { statics, weight: room.field("weight").value, prioritized: room.field("prioritized").value,
+            minSectorsFromEnd: room.field("minSectorsFromEnd").value, enemies: WM_ENEMY_PLAN.captured };
+        room.field("prioritized").value = true;
+        room.field("weight").value = 1e9;
+        room.field("minSectorsFromEnd").value = 0;
+        return saved;
+    }
+    function roomPlanRestore(room, saved) {
+        for (const k of ["weight", "prioritized", "minSectorsFromEnd"]) room.field(k).value = saved[k];
+        for (const [n, v] of saved.statics) Main.class("WorldGenerator").field(n).value = v;
+        WM_ENEMY_PLAN.captured = saved.enemies;
+    }
+    function roomPlanJob(world, seed) {
+        let fye = null;
+        for (const m of Main.class("ss").methods) if (wmIsPlanGeneratorSig(m)) { fye = m; break; }
+        if (!fye) throw new Error("world planner not found (possible game update)");
+        const box = (i) => { const o = fye.parameters[i].type.class.alloc(); o.method(".ctor").invoke(); return o; };
+        const planBox = box(0), stateBox = box(1);
+        const pins = [holdObj(planBox), holdObj(stateBox)];
+        ROOM_PLAN.planning = true;
+        try {
+            const it = fye.invoke(planBox, stateBox, world, wmGenModes().Level, seed);
+            pins.push(holdObj(it));
+            const current = it.class.fields.find((f) => !f.isStatic && f.type.name === "WorldGenerator.ox").name;
+            return { it, planBox, pins, current };
+        } finally { ROOM_PLAN.planning = false; }
+    }
+    function roomPlanStep(job) {
+        const start = Date.now();
+        ROOM_PLAN.planning = true;
+        try {
+            while (Date.now() - start < 30) {
+                if (!job.it.method("MoveNext").invoke()) return true;
+                const ox = enumKeyToInt(job.it.field(job.current).value);
+                if (ox === 2) return true;
+                if (ox === 1) return false;
+            }
+            return false;
+        } finally { ROOM_PLAN.planning = false; }
+    }
+    function roomPlanFind(job, room) {
+        const plan = wmPlanFromHolder(job.planBox), rooms = plan && wmPlanRooms(plan);
+        if (!rooms) throw new Error("the planner finished without any rooms");
+        let hit = null;
+        for (let i = 0; i < rooms.length; i++) {
+            const rp = rooms.get(i), r = rp.field("room").value;
+            if (r.handle.isNull() || !r.handle.equals(room.handle)) continue;
+            const b = rp.field("bounds").value, pos = b.field("position").value, size = b.field("size").value;
+            const found = { plan, index: i, rooms: rooms.length, flipped: !!rp.field("flipped").value,
+                x0: pos.field("x").value, y0: pos.field("y").value, w: size.field("x").value, h: size.field("y").value };
+            if (!found.flipped) return found;
+            hit = hit || found;
+        }
+        return hit;
+    }
+    function roomPlanLayers(at, shared) {
+        const inside = (x, y) => x >= at.x0 && x < at.x0 + at.w && y >= at.y0 && y < at.y0 + at.h;
+        const lx = (x, width) => round3(at.flipped ? at.x0 + at.w - x - width : x - at.x0);
+        const ly = (y) => round3(y - at.y0);
+        const sp = shared || wmReadSectorPlans(at.plan);
+        if (!sp.ok) throw new Error(sp.error);
+        const unreadable = ["platforms", "water", "hazards", "breakables", "barriers"].filter((k) => sp.errors && sp.errors[k]);
+        if (unreadable.length) throw new Error("unreadable block plan: " + unreadable.map((k) => k + ": " + sp.errors[k]).join(", "));
+        const runs = (list, fix) => list.filter((e) => inside(e.x, e.y)).map((e) => {
+            const o = Object.assign({}, e, { x: lx(e.x, e.width || 1), y: ly(e.y) });
+            delete o.sector;
+            delete o.flipped;
+            if (at.flipped && fix) fix(o);
+            return o;
+        });
+        const swap = (a, b) => (o) => { const t = o[a]; o[a] = o[b]; o[b] = t; };
+        const out = {
+            platforms: runs(sp.platforms, swap("connectingLeft", "connectingRight")),
+            water: runs(sp.water, swap("leftWall", "rightWall")),
+            hazards: runs(sp.hazards), breakables: runs(sp.breakables), barriers: runs(sp.barriers),
+            objects: [], decorations: [], layerTiles: []
+        };
+        const local = (v) => { const p = wmXY(v); return inside(p.x, p.y) ? [lx(p.x, 0), ly(p.y)] : null; };
+        const sectors = at.plan.field("sectorBlocksPlans").value;
+        for (let s = 0; s < sectors.length; s++) {
+            if (sectors.get(s).handle.isNull()) continue;
+            const lists = wmFields(sectors.get(s));
+            for (const item of wmListToArr(lists[3])) {
+                const v = wmFields(item), pts = [];
+                for (let i = 0; i < v[6].length; i++) pts.push(local(v[6].get(i)));
+                if (!pts.some((p) => p)) continue;
+                const all = pts.map((p, i) => p || [lx(wmXY(v[6].get(i)).x, 0), ly(wmXY(v[6].get(i)).y)]);
+                const size = wmXY(v[5]);
+                out.objects.push({ k: "float", type: enumKeyToInt(v[0]), w: round3(size.x), h: round3(size.y), pts: all,
+                    count: v[1], speed: round3(v[2]), easing: round3(v[3]), timeOffset: round3(v[4]) });
+            }
+            for (const item of wmListToArr(lists[4])) {
+                const v = wmFields(item), p = local(v[1]);
+                if (p) out.objects.push({ k: "liquidp", type: enumKeyToInt(v[0]), w: 0, h: 0, pts: [p] });
+            }
+        }
+        const deco = !shared && at.plan.field("decorationPlans").value;
+        for (let layer = 0; deco && layer < deco.length; layer++) {
+            const list = [];
+            for (const pc of wmListToArr(deco.get(layer))) {
+                const p = local(pc.field("luz").value);
+                if (!p) continue;
+                const d = { pos: p };
+                for (const f of pc.class.fields) if (!f.isStatic && f.name !== "luz") d[f.name] = plainValue(pc.field(f.name).value, 0);
+                list.push(d);
+            }
+            out.decorations.push(list);
+        }
+        const tiles = !shared && at.plan.field("layerTiles").value;
+        for (let layer = 0; tiles && !tiles.handle.isNull() && layer < tiles.length; layer++) {
+            const a = tiles.get(layer), cells = [];
+            if (!a.handle.isNull() && a.length) {
+                const xy = new Int32Array(a.elements.handle.readByteArray(a.length * 8));
+                for (let i = 0; i < xy.length; i += 2) if (inside(xy[i], xy[i + 1])) cells.push([lx(xy[i], 1), ly(xy[i + 1])]);
+            }
+            out.layerTiles.push(cells);
+        }
+        return out;
+    }
+    async function roomPlanRun(found, path, firstSeed) {
+        const room = found.room, main = (fn) => runOnMainThread(fn, 15000);
+        let saved = null, best = null;
+        const started = Date.now(), ms = { plan: 0, read: 0, frames: 0 };
+        try {
+            const world = roomPlanWorld(found.worldValue);
+            if (!world) throw new Error("no WorldObject for " + found.worldName);
+            saved = await main(() => roomPlanPrepare(room));
+            for (let n = 0; n < ROOM_PLAN_ATTEMPTS && !best; n++) {
+                const seed = firstSeed === null ? Math.floor(Math.random() * 0x7fffffff) : (firstSeed + n) | 0;
+                ROOM_PLAN.status = { state: "planning", path, attempt: n + 1, seed };
+                const job = await main(() => roomPlanJob(world, seed));
+                try {
+                    const deadline = Date.now() + ROOM_PLAN_TIMEOUT_MS;
+                    while (ms.frames++, !await main(() => roomPlanStep(job))) if (Date.now() > deadline) throw new Error("the planner timed out");
+                    await main(() => {
+                        const at = roomPlanFind(job, room);
+                        if (!at) return;
+                        const t = Date.now();
+                        best = { at, seed, layers: roomPlanLayers(at, wmReadSectorPlans(at.plan)) };
+                        ms.read = Date.now() - t;
+                    });
+                } finally {
+                    await main(() => Main.class("WorldGenerator").method("etk").invoke());
+                    for (const release of job.pins) release();
+                }
+            }
+        } finally {
+            if (saved) await main(() => roomPlanRestore(room, saved));
+        }
+        if (!best) throw new Error(`${path} absent from ${ROOM_PLAN_ATTEMPTS} plans (possible door height mismatch)`);
+        ms.plan = Date.now() - started - ms.read;
+        const { at, seed, layers } = best, file = `${ROOM_DUMP_DIR}/${path.replace("/", "_")}.json`;
+        writeUserFile(file, JSON.stringify({ path, seed, mirrored: at.flipped, w: at.w, h: at.h, layers }));
+        const text = {}, counts = {};
+        for (const k in layers) {
+            text[k] = JSON.stringify(layers[k]);
+            counts[k] = k === "decorations" || k === "layerTiles" ? layers[k].reduce((n, a) => n + a.length, 0) : layers[k].length;
+        }
+        const before = ROOM_PLAN.last[path];
+        ROOM_PLAN.last[path] = text;
+        return { state: "done", path, ms, file, seed, mirrored: at.flipped, planRoom: `${at.index + 1}/${at.rooms}`, counts,
+            changedSinceLastDump: before ? Object.keys(text).filter((k) => text[k] !== before[k]) : "dump again to compare" };
+    }
+    function markRoomLayersAppliedImpl(path) {
+        const dump = getRoomLayersImpl(path);
+        if (!dump.ok) return dump;
+        delete dump.ok;
+        const found = findRoomByPath(path);
+        writeUserFile(`${ROOM_DUMP_DIR}/${found.worldName}_${found.index}.json`, JSON.stringify(Object.assign(dump, { applied: true })));
+        return { ok: true };
+    }
+    function getRoomLayersImpl(path) {
+        ensureWorldGenClasses();
+        const found = findRoomByPath(path);
+        if (found.error) return { ok: false, error: found.error };
+        let text;
+        try { text = String(readUserFile(`${ROOM_DUMP_DIR}/${found.worldName}_${found.index}.json`)); }
+        catch (e) { return { ok: false, error: "room dump required (DUMP)" }; }
+        return Object.assign({ ok: true }, JSON.parse(text));
+    }
+    function roomLayersStartImpl(path, seed) {
+        if (ROOM_PLAN.busy) return { ok: false, error: "room dump in progress" };
+        ensureWorldGenClasses();
+        const found = findRoomByPath(path);
+        if (found.error) return { ok: false, error: found.error };
+        if (unityAlive(Main.class("GameManager").field("player").value)) return { ok: false, error: "exit run required: planning overwrites live world data" };
+        if (found.room.field("isBackground").value || found.room.field("isTutorial").value) return { ok: false, error: "background and tutorial rooms are not part of level plans" };
+        const at = `${found.worldName}/${found.index}`, first = seed === undefined || seed === null || seed === "" ? null : Number(seed) | 0;
+        ROOM_PLAN.busy = true;
+        ROOM_PLAN.status = { state: "planning", path: at };
+        roomPlanRun(found, at, first)
+            .then((r) => { ROOM_PLAN.status = r; })
+            .catch((e) => { ROOM_PLAN.status = { state: "failed", path: at, error: String(e) }; console.log("[room layers] " + (e.stack || e)); })
+            .then(() => { ROOM_PLAN.busy = false; });
+        return { ok: true, path: at };
+    }
+    const WORLD_AUTO_FLAG = `${ROOM_DUMP_DIR}/worldmap_auto.txt`, WORLD_CACHE = `${ROOM_DUMP_DIR}/worldmap.json`;
+    const WORLD_AUTO = { on: null, data: null, it: null, hooked: false };
+    function worldAutoOn() {
+        if (WORLD_AUTO.on === null) { try { WORLD_AUTO.on = String(readUserFile(WORLD_AUTO_FLAG)).trim() === "1"; } catch (e) { WORLD_AUTO.on = false; } }
+        return WORLD_AUTO.on;
+    }
+    function setWorldAutoImpl(on) {
+        WORLD_AUTO.on = !!on;
+        writeUserFile(WORLD_AUTO_FLAG, on ? "1" : "0");
+        if (on) { ensureWorldGenClasses(); if (!WORLD_PLAN.installed && !WORLD_PLAN.hookError) installWorldPlanHook(); }
+        return { ok: true, on: WORLD_AUTO.on };
+    }
+    const worldLevelRec = () => { const list = WORLD_PLAN.history.filter((h) => h.mode !== wmGenModes().WorldBackground); return list[list.length - 1]; };
+    function worldCached() {
+        if (!WORLD_AUTO.data) { try { WORLD_AUTO.data = JSON.parse(String(readUserFile(WORLD_CACHE))); } catch (e) {} }
+        return WORLD_AUTO.data;
+    }
+    function worldKeep(data) {
+        WORLD_AUTO.data = data;
+        try { writeUserFile(WORLD_CACHE, JSON.stringify(data)); } catch (e) { console.log("[world grid] not cached to disk: " + e); }
+    }
+    function worldWatchPlan(it) {
+        WORLD_AUTO.it = it.handle;
+        if (WORLD_AUTO.hooked) return;
+        const current = it.class.fields.find((f) => !f.isStatic && f.type.name === "WorldGenerator.ox").name;
+        Interceptor.attach(it.class.method("MoveNext").virtualAddress, {
+            onEnter(args) { this.mine = !!WORLD_AUTO.it && args[0].equals(WORLD_AUTO.it); },
+            onLeave(more) {
+                if (!this.mine) return;
+                try {
+                    if ((more.toInt32() & 0xff) && enumKeyToInt(new Il2Cpp.Object(WORLD_AUTO.it).field(current).value) !== 2) return;
+                    WORLD_AUTO.it = null;
+                    const data = readWorldGrid(false);
+                    if (!data.ok) return console.log("[world grid] auto capture failed: " + data.error);
+                    worldKeep(data);
+                    console.log(`[world grid] captured ${data.world} ${data.w}x${data.h} in ${data.ms} ms`);
+                } catch (e) { WORLD_AUTO.it = null; console.log("[world grid] auto capture failed: " + (e.stack || e)); }
+            }
+        });
+        WORLD_AUTO.hooked = true;
+    }
+    function getWorldGridImpl(withDecor) {
+        ensureWorldGenClasses();
+        if (!WORLD_PLAN.installed && !WORLD_PLAN.hookError) installWorldPlanHook();
+        const rec = worldLevelRec(), cached = worldCached();
+        if (!withDecor && cached && (rec ? cached.stamp === rec.t : true))
+            return rec ? Object.assign({}, cached, { enemies: worldPoints(cached, WM_ENEMY_PLAN.captured) }) : cached;
+        const data = readWorldGrid(withDecor);
+        if (data.ok && !withDecor) worldKeep(data);
+        return data;
+    }
+    const worldPoints = (d, list) => list.map((p) => [Math.floor(p.x - d.minX), d.h - 1 - Math.floor(p.y - d.minY)])
+        .filter(([x, y]) => x >= 0 && y >= 0 && x < d.w && y < d.h);
+    const MAP_DOTS = { player: null, enemies: [], busy: false, failed: false };
+    function getMapDotsImpl(withEnemies) {
+        if (!MAP_DOTS.busy) {
+            MAP_DOTS.busy = true;
+            runOnMainThread(() => {
+                const at = (o) => { const p = o.method("get_transform").invoke().method("get_position").invoke(); return { x: p.field("x").value, y: p.field("y").value }; };
+                const player = Main.class("GameManager").field("player").value;
+                const enemies = [];
+                MAP_DOTS.player = unityAlive(player) ? at(player) : null;
+                if (MAP_DOTS.player && withEnemies) {
+                    const all = WorldGenCoreImage.class("UnityEngine.Object").method("FindObjectsByType", 3).invoke(Main.class("Enemy").type.object, 0, 0);
+                    for (let i = 0; i < all.length; i++) {
+                        const enemy = all.get(i);
+                        if (unityAlive(enemy) && enemy.field("health").value > 0) enemies.push(at(enemy));
+                    }
+                }
+                MAP_DOTS.enemies = enemies;
+            }, 1000).catch((e) => {
+                MAP_DOTS.player = null;
+                MAP_DOTS.enemies = [];
+                if (!MAP_DOTS.failed) console.log("[world grid] dots not read: " + e);
+                MAP_DOTS.failed = true;
+            }).then(() => { MAP_DOTS.busy = false; });
+        }
+        return { player: MAP_DOTS.player, enemies: MAP_DOTS.enemies };
+    }
+    function readWorldGrid(withDecor) {
+        const started = Date.now();
+        const found = wmLocatePlan(0);
+        if (!found.ok) return found;
+        const sp = wmReadSectorPlans(found.plan);
+        if (!sp.ok) return sp;
+        const pathIndex = wmBuildRoomPathIndex(), rooms = [];
+        for (let i = 0; i < found.roomsArr.length; i++) {
+            const rp = found.roomsArr.get(i), room = rp.field("room").value;
+            if (!room || room.handle.isNull()) continue;
+            const b = rp.field("bounds").value, pos = b.field("position").value, size = b.field("size").value;
+            rooms.push({ room, path: pathIndex.get(String(room.handle)), plan: found.plan, flipped: !!rp.field("flipped").value,
+                x0: pos.field("x").value, y0: pos.field("y").value, w: size.field("x").value, h: size.field("y").value });
+        }
+        if (!rooms.length) return { ok: false, error: "no rooms in the plan" };
+        const minX = Math.min(...rooms.map((r) => r.x0)), minY = Math.min(...rooms.map((r) => r.y0));
+        const w = Math.max(...rooms.map((r) => r.x0 + r.w)) - minX, h = Math.max(...rooms.map((r) => r.y0 + r.h)) - minY;
+        const t = new Array(w * h).fill(-1), m = new Array(w * h).fill(0);
+        const cell = (x, y) => { const col = Math.floor(x), row = h - 1 - Math.floor(y); return col >= 0 && row >= 0 && col < w && row < h ? row * w + col : -1; };
+        const mark = (x, y, bit) => { const k = cell(x, y); if (k >= 0) m[k] |= bit; };
+        for (const r of rooms) {
+            const L = Object.assign(wmReadRoomLayout(r.room), { x0: r.x0 - minX, y0: r.y0 - minY, flipped: r.flipped });
+            for (let ly = 0; ly < L.sizeY; ly++) for (let lx = 0; lx < L.sizeX; lx++) {
+                const p = wmWorld(L, lx, ly), k = cell(p.x, p.y);
+                if (k >= 0) t[k] = L.tiles[ly * L.sizeX + lx] | 0;
+            }
+            const tall = (d, bit) => { const p = wmWorld(L, d.x, d.y); for (let i = 0; i < d.height; i++) mark(p.x, p.y + i, bit); };
+            if (L.entrance) tall(L.entrance, 1);
+            for (const d of L.exits) tall(d, 1);
+            for (const d of L.gates) tall(d, 32);
+        }
+        const level = roomPlanLayers({ plan: found.plan, x0: minX, y0: minY, w, h, flipped: false }, sp);
+        const wide = (list, bit) => { for (const p of list) for (let i = 0; i < p.width; i++) mark(p.x + i, p.y, p.isBreakable ? 64 : bit); };
+        wide(level.platforms, 2); wide(level.breakables, 64); wide(level.hazards, 4);
+        for (const p of level.water) for (let j = 0; j < p.maxDepth; j++) for (let i = 0; i < p.width; i++) mark(p.x + i, p.y - j, 8);
+        for (const p of level.barriers) for (let i = 0; i < p.height; i++) mark(p.x, p.y + i, 16);
+        let saved = 0, failed = 0;
+        for (const r of rooms) {
+            if (!r.path) continue;
+            const file = `${ROOM_DUMP_DIR}/${r.path.replace("/", "_")}.json`;
+            try { readUserFile(file); continue; } catch (e) {}
+            try {
+                writeUserFile(file, JSON.stringify({ path: r.path, seed: found.rec ? found.rec.seedArg : null, mirrored: r.flipped, w: r.w, h: r.h, layers: roomPlanLayers(r, sp) }));
+                saved++;
+            } catch (e) { failed++; console.log(`[world grid] ${r.path} not saved: ${e}`); }
+        }
+        let decor = null;
+        if (withDecor) { const d = wmReadDecorationPlans(found.plan, Infinity); decor = d.ok ? worldPoints({ minX, minY, w, h }, d.sample) : []; }
+        const named = rooms.find((r) => r.path);
+        return { ok: true, w, h, minX, minY, stamp: found.rec ? found.rec.t : 0, ms: Date.now() - started, t, m, o: level.objects, decor, enemies: worldPoints({ minX, minY, w, h }, WM_ENEMY_PLAN.captured),
+            world: named ? named.path.split("/")[0] : "", rooms: rooms.length, saved, failed };
+    }
+    const WG_LOG = { installed: false, lines: [], dirty: false, load: null, names: null, edited: new Set() };
+    const WG_LOG_FILE = "/sdcard/Documents/corebound/worldgen.log", WG_STALL_MS = 6000, WG_SAME_STATE_MS = 30000;
+    function wgLog(msg) {
+        const line = `${new Date().toISOString().slice(11, 23)} ${msg}`;
+        console.log("[worldgen] " + line);
+        WG_LOG.lines.push(line);
+        if (WG_LOG.lines.length > 600) WG_LOG.lines.shift();
+        WG_LOG.dirty = true;
+    }
+    function wgSymbol(address) {
+        if (!WG_LOG.names) {
+            WG_LOG.names = [];
+            for (const klass of Il2Cpp.domain.assembly("Assembly-CSharp").image.classes) for (const m of klass.methods) {
+                if (!m.virtualAddress.isNull()) WG_LOG.names.push([m.virtualAddress, `${klass.type.name}.${m.name}`]);
+            }
+            WG_LOG.names.sort((a, b) => a[0].compare(b[0]));
+        }
+        let lo = 0, hi = WG_LOG.names.length - 1;
+        while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (WG_LOG.names[mid][0].compare(address) <= 0) lo = mid + 1; else hi = mid - 1;
+        }
+        const hit = WG_LOG.names[hi], mod = Process.findModuleByAddress(address);
+        const at = mod ? `${mod.name}+0x${address.sub(mod.base).toString(16)}` : String(address);
+        const off = hit ? address.sub(hit[0]) : null;
+        return off && off.compare(ptr(0xa000)) < 0 ? `${hit[1]}+0x${off.toString(16)} (${at})` : at;
+    }
+    function wgStack(context, fuzzy) {
+        try { return Thread.backtrace(context, fuzzy ? Backtracer.FUZZY : Backtracer.ACCURATE).slice(0, 14).map((a) => "    " + wgSymbol(a)).join("\n"); }
+        catch (e) { return "    (no backtrace: " + e + ")"; }
+    }
+    const wgGenState = () => { const v = enumKeyToInt(Main.class("WorldGenerator").field("generationState").value); return WM_GEN_STATE_NAMES[v] || String(v); };
+    function wgStep(kind, self, offsets) {
+        const now = Date.now(), resume = self.add(offsets.state).readS32(), gen = wgGenState();
+        let load = WG_LOG.load;
+        if (!load || load.done || (kind === "builder" && resume === 0)) {
+            load = WG_LOG.load = { start: now, steps: 0, gen: null, kind: null, genAt: now, trail: [], errors: new Set(), exceptions: 0, reported: 0, done: false };
+            wgLog(`--- loading started (${kind}) ---`);
+        }
+        load.steps++;
+        load.last = now;
+        load.self = self;
+        load.offsets = offsets;
+        load.thread = Process.getCurrentThreadId();
+        if (gen !== load.gen) { load.gen = gen; load.genAt = now; load.reported = 0; wgLog(`state ${gen} at +${now - load.start} ms, step ${load.steps}`); }
+        load.kind = kind;
+        const at = `${kind}@${resume}`;
+        if (!load.trail.slice(-2).includes(at)) { load.trail.push(at); if (load.trail.length > 30) load.trail.shift(); }
+    }
+    const wgHistory = (load) => `${load.steps} steps, last resume points: ${load.trail.slice(-12).join(" ")}`;
+    function wgReport() {
+        const started = Date.now();
+        const rec = WORLD_PLAN.history[WORLD_PLAN.history.length - 1];
+        const plan = rec && wmPlanFromHolder(rec.holder), rooms = plan && wmPlanRooms(plan);
+        if (!rooms) return wgLog("no level plan captured, rooms unknown");
+        const names = [];
+        for (let i = 0; i < rooms.length; i++) names.push(tryGetObjectName(rooms.get(i).field("room").value) + (rooms.get(i).field("flipped").value ? " (mirrored)" : ""));
+        wgLog(`rooms in this level: ${names.join(", ")}`);
+        for (const path of WG_LOG.edited) {
+            const found = findRoomByPath(path), at = !found.error && roomPlanFind({ planBox: rec.holder }, found.room);
+            if (!at) { wgLog(`edited room ${path} is NOT in this level`); continue; }
+            wgLog(`edited room ${path} is in this level${at.flipped ? " mirrored" : ""}`);
+        }
+        wgLog(`level report took ${Date.now() - started} ms`);
+    }
+    const wgReportSoon = () => runOnMainThread(wgReport, 10000).catch((e) => wgLog("level report failed: " + e));
+    function wgWatch() {
+        const load = WG_LOG.load, now = Date.now();
+        if (load && !load.done) {
+            const builder = load.kind === "builder", current = load.self.add(load.offsets.current).readS32();
+            const idle = now - load.last;
+            if (idle > 500 && current === 2 && builder) { load.done = true; wgLog(`loading finished in ${load.last - load.start} ms`); wgReportSoon(); }
+            else if (idle > WG_STALL_MS && !load.pinging) {
+                load.pinging = true;
+                runOnMainThread(() => {
+                    if (load.gen === "EnemySpawning" && !load.exceptions && unityAlive(Main.class("GameManager").field("player").value)) {
+                        wgLog("loading finished (player present)");
+                        wgReportSoon();
+                    } else wgLog(`STOPPED in ${load.gen}: ${load.kind} no longer stepped (ended or threw); game running. ${wgHistory(load)}`);
+                    load.done = true;
+                }, 3000).catch(() => {
+                    if (load.reported++ < 3) {
+                        const thread = Process.enumerateThreads().find((t) => t.id === load.thread);
+                        wgLog(`FROZEN in ${load.gen}: game thread inactive for ${Date.now() - load.last} ms. ${wgHistory(load)}\n` +
+                            (thread ? wgStack(thread.context, true) : "    (game thread not found)"));
+                    }
+                }).then(() => { load.pinging = false; });
+            } else if (idle < 1000 && now - load.genAt > WG_SAME_STATE_MS * (load.reported + 1)) {
+                load.reported++;
+                wgLog(`LOOPING? still ${load.gen} after ${Math.round((now - load.genAt) / 1000)} s. ${wgHistory(load)}`);
+            }
+        }
+        if (WG_LOG.dirty) {
+            WG_LOG.dirty = false;
+            try { writeUserFile(WG_LOG_FILE, WG_LOG.lines.join("\n") + "\n"); } catch (e) { console.log("[worldgen] log file not written: " + e); }
+        }
+    }
+    function wgOnThrow(args) {
+        const load = WG_LOG.load;
+        if (!load || load.done || load.exceptions >= 25 || ROOM_PLAN.planning) return;
+        try {
+            if (String(args[1].add(Process.pointerSize).readPointer().readCString()).indexOf("Il2Cpp") === -1) return;
+            const ex = new Il2Cpp.Object(args[0].readPointer());
+            const text = (name) => { try { const s = ex.method(name, 0).invoke(); return s.handle.isNull() ? "" : s.content; } catch (e) { return ""; } };
+            const summary = `${ex.class.type.name}: ${text("get_Message")}`;
+            load.exceptions++;
+            if (load.errors.has(summary)) return;
+            load.errors.add(summary);
+            wgLog(`EXCEPTION in ${load.gen}: ${summary} ${text("get_StackTrace")}\n${wgStack(this.context, false)}`);
+        } catch (e) { wgLog("unreadable exception: " + e); }
+    }
+    function installWorldGenLog() {
+        if (WG_LOG.installed) return;
+        const hook = (kind, klass) => {
+            const move = klass.methods.find((m) => m.name === "MoveNext"), current = klass.fields.find((f) => !f.isStatic && f.type.name === "WorldGenerator.ox");
+            const state = klass.fields.find((f) => !f.isStatic && f.type.name === "System.Int32");
+            if (!move || !current || !state) return false;
+            const offsets = { state: state.offset, current: current.offset };
+            Interceptor.attach(move.virtualAddress, function (args) {
+                    if (ROOM_PLAN.planning) return;
+                    try { wgStep(kind, args[0], offsets); } catch (e) { console.log("[worldgen] step log failed: " + e); }
+                });
+            return true;
+        };
+        let found = 0;
+        for (const outer of Main.class("WorldGenerator").nestedClasses) for (const inner of outer.nestedClasses) if (hook("builder", inner)) found++;
+        for (const inner of Main.class("ss").nestedClasses) if (hook("planner", inner)) found++;
+        if (!found) throw new Error("loading coroutines not found (possible game update)");
+        const throwers = new Map();
+        for (const m of Process.enumerateModules()) { const p = m.findExportByName("__cxa_throw"); if (p) throwers.set(String(p), [p, m.name]); }
+        for (const [p] of throwers.values()) Interceptor.attach(p, wgOnThrow);
+        setInterval(() => { try { wgWatch(); } catch (e) { console.log("[worldgen] watchdog: " + e); } }, 1000);
+        WG_LOG.installed = true;
+        console.log(`[worldgen] loading log ready: ${found} coroutines, throw hooks in: ${[...throwers.values()].map((t) => t[1]).join(" ") || "NONE"}, file ${WG_LOG_FILE}`);
+    }
+    const SANDBOX_MODE = { immortal: false, oneTap: false, noEnemies: false, hidePlayer: false, fly: false, noclip: false, freecam: false, hideUi: false, stopTime: false, breakTap: false };
+    const sandboxWants = (key) => SANDBOX_CONFIG.enabled && SANDBOX_MODE[key];
+    const sandboxFlying = () => sandboxWants("fly");
+    const sandboxMoving = () => sandboxWants("fly") || sandboxWants("noclip");
+    let sandboxFallSpeed = 0;
+    const sandboxHidden = new Map(), sandboxBodies = new Map(), sandboxFailed = new Set();
+    const SANDBOX_FLY_SPEED = 8;
+    let sandboxFlySpeed = 0;
+    let sandboxFlyInput = 0, sandboxCamera = null, sandboxFlyHooked = false, sandboxCameraHooked = false;
+    function sandboxFail(what, e) {
+        if (!sandboxFailed.has(what)) console.log(`[sandbox] ${what} failed: ${e && e.stack || e}`);
+        sandboxFailed.add(what);
+    }
+    let sandboxDamageHooked = false, sandboxTimer = null;
+    function hookSandboxDamage() {
+        if (sandboxDamageHooked) return;
+        const entity = Main.class("Entity"), enemy = Main.class("Enemy"), game = Main.class("GameManager"), seen = new Set();
+        for (const klass of Main.classes) {
+            if (!entity.isAssignableFrom(klass)) continue;
+            for (const m of klass.methods) {
+                if (m.name !== "Damage" || m.virtualAddress.isNull() || seen.has(m.virtualAddress.toString())) continue;
+                seen.add(m.virtualAddress.toString());
+                Interceptor.attach(m.virtualAddress, {
+                    onEnter(args) {
+                        this.restore = null;
+                        if (!SANDBOX_CONFIG.enabled) return;
+                        try {
+                            const hit = new Il2Cpp.Object(args[0]), player = game.field("player").value;
+                            if (!player.handle.isNull() && hit.handle.equals(player.handle)) {
+                                if (!SANDBOX_MODE.immortal) return;
+                                this.restore = [hit.field("health"), hit.field("shieldHealth")].map((f) => [f, f.value]);
+                                for (const [f] of this.restore) f.value = 1e9;
+                            } else if (SANDBOX_MODE.oneTap && enemy.isAssignableFrom(hit.class)) {
+                                const health = hit.field("health");
+                                if (health.value > 0.001) health.value = 0.001;
+                            }
+                        } catch (e) { console.log("[sandbox] damage hook: " + e); }
+                    },
+                    onLeave() {
+                        if (this.restore) for (const [f, value] of this.restore) f.value = value;
+                    }
+                });
+            }
+        }
+        if (!seen.size) throw new Error("entity Damage method not found (possible game update)");
+        sandboxDamageHooked = true;
+    }
+    function sandboxShowPlayer() {
+        for (const { renderer, release } of sandboxHidden.values()) {
+            try { if (unityAlive(renderer)) renderer.method("set_enabled").invoke(true); } catch (e) {}
+            release();
+        }
+        sandboxHidden.clear();
+    }
+    let sandboxHideRun = "", sandboxHidePasses = 0;
+    function sandboxHideDue() {
+        const game = Main.class("GameManager"), player = game.field("player").value, hull = game.field("playerHull").value;
+        const run = String(player.handle) + " " + String(hull.handle);
+        if (run !== sandboxHideRun) { sandboxHideRun = run; sandboxHidePasses = 2; }
+        else if (sandboxHidePasses === 1 && !hull.handle.isNull() && hull.field("doingSpawnAnimation").value) return false;
+        return sandboxHidePasses > 0;
+    }
+    function sandboxHidePlayer() {
+        if (!sandboxWants("hidePlayer")) { sandboxHideRun = ""; return sandboxShowPlayer(); }
+        if (!sandboxHideDue()) return;
+        sandboxHidePasses--;
+        ensureWorldGenClasses();
+        const game = Main.class("GameManager"), type = WorldGenCoreImage.class("UnityEngine.Renderer").type.object;
+        const hide = (found) => {
+            if (!found || found.handle.isNull()) return;
+            const renderer = new Il2Cpp.Object(found.handle), key = String(renderer.handle);
+            if (!renderer.method("get_enabled").invoke()) return;
+            renderer.method("set_enabled").invoke(false);
+            if (!sandboxHidden.has(key)) sandboxHidden.set(key, { renderer, release: holdObj(renderer) });
+        };
+        const player = game.field("player").value, hull = game.field("playerHull").value;
+        const stack = [player, hull].filter(unityAlive).map((o) => o.method("get_transform").invoke());
+        for (let n = 0; stack.length && n < 600; n++) {
+            const node = stack.pop();
+            hide(getComponentOf(node.method("get_gameObject").invoke(), type));
+            for (let i = node.method("get_childCount").invoke() - 1; i >= 0; i--) stack.push(node.method("GetChild").invoke(i));
+        }
+        if (!unityAlive(player)) return;
+        for (const [field, inner] of [["sprites"], ["cores"], ["lines", "renderer"]]) {
+            const list = player.field(field).value;
+            for (let i = 0; list && !list.handle.isNull() && i < list.length; i++) {
+                const item = list.get(i);
+                if (unityAlive(item)) hide(inner ? item.field(inner).value : item);
+            }
+        }
+    }
+    function sandboxFlyStep() {
+        if (!sandboxMoving()) return;
+        const game = Main.class("GameManager"), player = game.field("player").value;
+        if (!game.field("playerAlive").value || !unityAlive(player)) return;
+        const body = player.field("rigidbody").value, key = String(body.handle);
+        if (!sandboxBodies.has(key)) sandboxBodies.set(key, { body, gravity: body.method("get_gravityScale").invoke(), release: holdObj(body), noclip: false });
+        const saved = sandboxBodies.get(key);
+        body.method("set_gravityScale").invoke(sandboxFlying() ? 0 : saved.gravity);
+        if (sandboxWants("noclip")) {
+            body.method("set_excludeLayers").invoke(game.field("instance").value.field("groundMask").value);
+            saved.noclip = true;
+        } else if (saved.noclip) sandboxSolid(saved);
+        if (!sandboxFlying()) {
+            const velocity = body.method("get_linearVelocity").invoke();
+            sandboxFallSpeed = Math.max(sandboxFallSpeed - 0.3, -20);
+            body.method("set_linearVelocity").invoke(makeFloatStruct(WorldGenCoreImage.class("UnityEngine.Vector2"),
+                { x: velocity.field("x").value, y: sandboxFallSpeed }));
+            return;
+        }
+        sandboxFallSpeed = 0;
+        const input = Main.class("InputManager"), hull = game.field("playerHull").value;
+        let x, y;
+        if (sandboxJoystick(hull)) {
+            const stick = input.field("vectorMovement").value;
+            x = stick.field("x").value; y = stick.field("y").value;
+            const length = Math.hypot(x, y);
+            if (length > 1) { x /= length; y /= length; }
+        } else {
+            x = Math.sign(input.field("walkMovement").value); y = sandboxFlyInput;
+        }
+        let speed = SANDBOX_FLY_SPEED;
+        if (sandboxFlySpeed > 0) speed = sandboxFlySpeed;
+        else if (unityAlive(hull)) {
+            const stats = hull.field("stats").value;
+            if (!stats.handle.isNull() && stats.field("moveSpeed").value > 0) speed = stats.field("moveSpeed").value;
+        }
+        body.method("set_linearVelocity").invoke(makeFloatStruct(WorldGenCoreImage.class("UnityEngine.Vector2"), { x: x * speed, y: y * speed }));
+    }
+    function sandboxJoystick(hull) {
+        return !!hull && !hull.handle.isNull() && hull.field("inputScheme").value.field("value__").value === 1;
+    }
+    function sandboxSolid(saved) {
+        const LayerMask = WorldGenCoreImage.class("UnityEngine.LayerMask");
+        saved.body.method("set_excludeLayers").invoke(makeValueStruct(LayerMask, { m_Mask: 0 }));
+        saved.noclip = false;
+    }
+    function sandboxLand() {
+        if (sandboxMoving()) return;
+        sandboxFallSpeed = 0;
+        for (const saved of sandboxBodies.values()) {
+            try {
+                if (unityAlive(saved.body)) { saved.body.method("set_gravityScale").invoke(saved.gravity); if (saved.noclip) sandboxSolid(saved); }
+            } catch (e) { sandboxFail("landing", e); }
+            saved.release();
+        }
+        sandboxBodies.clear();
+        sandboxFlyInput = 0;
+    }
+    function hookSandboxFly() {
+        if (sandboxFlyHooked) return;
+        ensureWorldGenClasses();
+        const hull = Main.class("Hull"), seen = new Set();
+        for (const klass of Main.classes) {
+            if (klass.name !== "Player" && !hull.isAssignableFrom(klass)) continue;
+            for (const m of klass.methods) {
+                if (m.name !== "FixedUpdate" || m.virtualAddress.isNull() || seen.has(String(m.virtualAddress))) continue;
+                seen.add(String(m.virtualAddress));
+                Interceptor.attach(m.virtualAddress, { onLeave() { try { sandboxFlyStep(); } catch (e) { sandboxFail("fly", e); } } });
+            }
+        }
+        sandboxFlyHooked = true;
+    }
+    function sandboxCameraStep() {
+        if (!sandboxWants("freecam")) return;
+        const game = Main.class("GameManager"), player = game.field("player").value;
+        if (!game.field("playerAlive").value || player.handle.isNull()) return;
+        const camera = Main.class("CameraManager").field("camera").value, transform = camera.method("get_transform").invoke();
+        const ortho = camera.method("get_orthographic").invoke();
+        if (!sandboxCamera || !sandboxCamera.player.equals(player.handle)) {
+            const at = transform.method("get_position").invoke(), z = at.field("z").value;
+            const half = ortho ? camera.method("get_orthographicSize").invoke() : Math.abs(z) * Math.tan(camera.method("get_fieldOfView").invoke() * Math.PI / 360);
+            sandboxCamera = { player: player.handle, x: at.field("x").value, y: at.field("y").value, z, half, zoom: 1, ortho };
+        }
+        const c = sandboxCamera;
+        if (ortho) camera.method("set_orthographicSize").invoke(c.half * c.zoom);
+        transform.method("set_position").invoke(makeFloatStruct(WorldGenCoreImage.class("UnityEngine.Vector3"), { x: c.x, y: c.y, z: ortho ? c.z : c.z * c.zoom }));
+    }
+    function sandboxCameraDrag(dx, dy, pinch) {
+        const c = sandboxCamera;
+        if (!c) return;
+        c.x -= dx * 2 * c.half * c.zoom;
+        c.y += dy * 2 * c.half * c.zoom;
+        if (pinch > 0) c.zoom = Math.max(0.25, Math.min(6, c.zoom / pinch));
+    }
+    function sandboxCameraRelease() {
+        if (sandboxWants("freecam") || !sandboxCamera) return;
+        const camera = Main.class("CameraManager").field("camera").value;
+        if (sandboxCamera.ortho && unityAlive(camera)) camera.method("set_orthographicSize").invoke(sandboxCamera.half);
+        sandboxCamera = null;
+    }
+    function hookSandboxCamera() {
+        if (sandboxCameraHooked) return;
+        ensureWorldGenClasses();
+        const late = Main.class("CameraManager").method("LateUpdate");
+        Interceptor.attach(late.virtualAddress, { onLeave() { try { sandboxCameraStep(); } catch (e) { sandboxFail("freecam", e); } } });
+        sandboxCameraHooked = true;
+    }
+    const sandboxHud = new Map();
+    function sandboxHideGroup(group, keepTouch) {
+        if (!unityAlive(group)) return;
+        const key = String(group.handle);
+        if (!sandboxHud.has(key)) sandboxHud.set(key, {
+            group, release: holdObj(group),
+            alpha: group.method("get_alpha").invoke(), touch: group.method("get_blocksRaycasts").invoke()
+        });
+        group.method("set_alpha").invoke(0);
+        if (!keepTouch) group.method("set_blocksRaycasts").invoke(false);
+    }
+    function sandboxHideHud() {
+        if (!sandboxWants("hideUi")) {
+            for (const saved of sandboxHud.values()) {
+                try {
+                    if (unityAlive(saved.group)) {
+                        saved.group.method("set_alpha").invoke(saved.alpha);
+                        saved.group.method("set_blocksRaycasts").invoke(saved.touch);
+                    }
+                } catch (e) { sandboxFail("show ui", e); }
+                saved.release();
+            }
+            sandboxHud.clear();
+            return;
+        }
+        ensureWorldGenClasses();
+        const hud = Main.class("HUDManager").field("instance").value;
+        if (unityAlive(hud)) for (const name of ["hudCanvasGroup", "onScreenHudCanvasGroup"]) sandboxHideGroup(hud.field(name).value, false);
+        const controls = Main.class("MobileControlsManager").field("instance").value;
+        if (unityAlive(controls)) sandboxHideGroup(controls.field("canvasGroup").value, true);
+    }
+    const SANDBOX_TIME_ROOTS = ["Entity", "Bullet", "Hazard", "MovingGround", "Liquid", "Pickup",
+        "PurveyorTentacle", "StridelordLeg", "ShatterclawArm", "CyclovaneGun", "SpawnScrapPile"];
+    const sandboxFrozen = new Map(), sandboxTimeKinds = new Map(), sandboxTimeHooks = [];
+    const sandboxSeen = new Set();
+    let sandboxTimeHooked = false, sandboxGate = null;
+    function sandboxTimeKind(klass) {
+        const key = String(klass.handle);
+        let kind = sandboxTimeKinds.get(key);
+        if (kind === undefined) {
+            kind = SANDBOX_TIME_ROOTS.find((name) => Main.class(name).isAssignableFrom(klass)) || "";
+            sandboxTimeKinds.set(key, kind);
+        }
+        return kind;
+    }
+    function sandboxOwnBullet(bullet) {
+        const parent = bullet.field("parent").value;
+        return !parent.handle.isNull() && parent.field("jfb").value.field("value__").value
+            === Main.class("cs").field("Player").value.field("value__").value;
+    }
+    function sandboxHeld(self) {
+        const object = new Il2Cpp.Object(self), kind = sandboxTimeKind(object.class);
+        if (!kind) return false;
+        if (kind === "Entity") return !self.equals(Main.class("GameManager").field("player").value.handle);
+        return kind !== "Bullet" || !sandboxOwnBullet(object);
+    }
+    function sandboxNativeGate(addresses) {
+        const own = (klass, name) => {
+            for (let k = klass; k; k = k.parent) {
+                const field = k.tryField(name);
+                if (field) return field;
+            }
+            throw new Error(`field ${name} not found on ${klass.name}`);
+        };
+        const kinds = [];
+        for (const klass of Main.classes) {
+            const root = sandboxTimeKind(klass);
+            if (root) kinds.push({ handle: klass.handle, kind: root === "Entity" ? 1 : root === "Bullet" ? 2 : 3 });
+        }
+        kinds.sort((a, b) => a.handle.compare(b.handle));
+        const size = Process.pointerSize;
+        const keys = Memory.alloc(kinds.length * size), values = Memory.alloc(kinds.length);
+        kinds.forEach((entry, i) => { keys.add(i * size).writePointer(entry.handle); values.add(i).writeU8(entry.kind); });
+        const originals = Memory.alloc(addresses.length * size);
+        addresses.forEach((address, i) => originals.add(i * size).writePointer(address));
+        const parent = own(Main.class("Bullet"), "parent"), team = own(parent.type.class, "jfb");
+        const config = Memory.alloc(4 * 4);
+        config.writeS32(kinds.length);
+        config.add(4).writeS32(parent.offset);
+        config.add(8).writeS32(team.offset);
+        config.add(12).writeS32(Main.class("cs").field("Player").value.field("value__").value);
+        const symbols = {
+            keys, values, originals, config,
+            player_field: Main.class("GameManager").field("player").handle,
+            static_get: Il2Cpp.module.getExportByName("il2cpp_field_static_get_value")
+        };
+        const code = `
+#include <glib.h>
+typedef void (* Method) (void * self, void * info);
+extern void * keys[];
+extern guint8 values[];
+extern void * originals[];
+extern gint32 config[];
+extern guint8 player_field[];
+extern void static_get (void * field, void * out);
+static int kind_of (void * klass) {
+  int low = 0, high = config[0] - 1;
+  while (low <= high) {
+    int mid = (low + high) / 2;
+    if (keys[mid] == klass) return values[mid];
+    if ((gsize) keys[mid] < (gsize) klass) low = mid + 1; else high = mid - 1;
+  }
+  return 0;
+}
+static int held (guint8 * self) {
+  int kind;
+  void * player = 0;
+  guint8 * parent;
+  if (self == 0) return 0;
+  kind = kind_of (*(void **) self);
+  if (kind == 1) {
+    static_get (player_field, &player);
+    return self != player;
+  }
+  if (kind != 2) return kind != 0;
+  parent = *(guint8 **) (self + config[1]);
+  return parent == 0 || *(gint32 *) (parent + config[2]) != config[3];
+}
+` + addresses.map((_, i) => `void g${i} (void * self, void * info) { if (!held (self)) ((Method) originals[${i}]) (self, info); }`).join("\n");
+        const module = new CModule(code, symbols);
+        return { module, keep: symbols, replacements: addresses.map((_, i) => module[`g${i}`]) };
+    }
+    function sandboxScriptGate(address) {
+        const original = new NativeFunction(address, "void", ["pointer", "pointer"], { exceptions: "propagate" });
+        return new NativeCallback((self, info) => {
+            if (sandboxWants("stopTime")) {
+                try { if (sandboxHeld(self)) return; } catch (e) { sandboxFail("time gate", e); }
+            }
+            original(self, info);
+        }, "void", ["pointer", "pointer"]);
+    }
+    function hookSandboxTime() {
+        if (sandboxTimeHooked) return;
+        if (sandboxTimeHooks.length) {
+            for (const hook of sandboxTimeHooks) Interceptor.replace(hook.address, hook.gate);
+            sandboxTimeHooked = true;
+            return;
+        }
+        ensureWorldGenClasses();
+        const seen = new Set(), addresses = [];
+        for (const klass of Main.classes) {
+            if (klass.name === "Player" || !sandboxTimeKind(klass)) continue;
+            for (const m of klass.methods) {
+                if (!["Update", "FixedUpdate", "LateUpdate"].includes(m.name) || m.parameterCount !== 0 || m.isStatic) continue;
+                const address = m.virtualAddress;
+                if (address.isNull() || seen.has(String(address))) continue;
+                seen.add(String(address));
+                try {
+                    if (Instruction.parse(address).mnemonic !== "ret") addresses.push(address);
+                } catch (e) { sandboxFail("read " + klass.name + "." + m.name, e); }
+            }
+        }
+        try { sandboxGate = sandboxNativeGate(addresses); }
+        catch (e) { sandboxFail("native time gate (using the slower script gate)", e); }
+        addresses.forEach((address, i) => {
+            try {
+                const gate = sandboxGate ? sandboxGate.replacements[i] : sandboxScriptGate(address);
+                Interceptor.replace(address, gate);
+                sandboxTimeHooks.push({ address, gate });
+            } catch (e) { sandboxFail("hook update " + address, e); }
+        });
+        sandboxTimeHooked = true;
+        console.log(`[sandbox] stop time: ${sandboxTimeHooks.length} update methods gated (${sandboxGate ? "native" : "script"})`);
+    }
+    function sandboxPlayerOwns(component) {
+        const game = Main.class("GameManager");
+        const mine = [game.field("player").value, game.field("playerHull").value].filter(unityAlive)
+            .map((o) => o.method("get_transform").invoke().handle);
+        let node = component.method("get_transform").invoke();
+        for (let n = 0; node && !node.handle.isNull() && n < 12; n++) {
+            if (mine.some((handle) => handle.equals(node.handle))) return true;
+            node = node.method("get_parent").invoke();
+        }
+        return false;
+    }
+    const sandboxZero = () => makeFloatStruct(WorldGenCoreImage.class("UnityEngine.Vector2"), { x: 0, y: 0 });
+    function sandboxHold(object, kind, prepare) {
+        const key = String(object.handle);
+        let saved = sandboxFrozen.get(key);
+        if (saved) return saved;
+        saved = { object, kind, release: holdObj(object), undo: [] };
+        sandboxFrozen.set(key, saved);
+        prepare(saved);
+        return saved;
+    }
+    function sandboxFreezeBody(body) {
+        if (sandboxPlayerOwns(body)) return true;
+        const bulletType = Main.class("Bullet").type.object;
+        const bullet = getComponentOf(body.method("get_gameObject").invoke(), bulletType);
+        const isBullet = !!bullet && !bullet.handle.isNull();
+        if (isBullet && sandboxOwnBullet(new Il2Cpp.Object(bullet.handle))) return true;
+        sandboxHold(body, "UnityEngine.Rigidbody2D", (entry) => {
+            const velocity = body.method("get_linearVelocity").invoke();
+            const x = velocity.field("x").value, y = velocity.field("y").value;
+            const spin = body.method("get_angularVelocity").invoke(), gravity = body.method("get_gravityScale").invoke();
+            entry.undo.push(() => {
+                body.method("set_linearVelocity").invoke(makeFloatStruct(WorldGenCoreImage.class("UnityEngine.Vector2"), { x, y }));
+                body.method("set_angularVelocity").invoke(spin);
+            });
+            body.method("set_linearVelocity").invoke(sandboxZero());
+            body.method("set_angularVelocity").invoke(0);
+            entry.undo.push(() => body.method("set_gravityScale").invoke(gravity));
+            body.method("set_gravityScale").invoke(0);
+            try {
+                if (isBullet) {
+                    entry.undo.push(() => body.method("set_simulated").invoke(true));
+                    body.method("set_simulated").invoke(false);
+                } else {
+                    const constraints = body.method("get_constraints").invoke();
+                    entry.undo.push(() => body.method("set_constraints").invoke(constraints));
+                    body.method("set_constraints").invoke(
+                        WorldGenCoreImage.class("UnityEngine.RigidbodyConstraints2D").field("FreezeAll").value);
+                }
+            } catch (e) { sandboxFail("pin body", e); }
+        });
+        return true;
+    }
+    function sandboxFreezeAnimator(animator) {
+        if (sandboxPlayerOwns(animator)) return true;
+        sandboxHold(animator, "UnityEngine.Animator", (entry) => {
+            if (!animator.method("get_enabled").invoke()) return;
+            entry.undo.push(() => animator.method("set_enabled").invoke(true));
+            animator.method("set_enabled").invoke(false);
+        });
+        return true;
+    }
+    function sandboxFreezeParticles(particles) {
+        if (!particles.method("get_isPlaying").invoke()) return false;
+        if (sandboxPlayerOwns(particles)) return true;
+        sandboxHold(particles, "UnityEngine.ParticleSystem", (entry) => entry.undo.push(() => particles.method("Play", 0).invoke()));
+        particles.method("Pause", 0).invoke();
+        return true;
+    }
+    function sandboxThaw(key, saved) {
+        if (unityAlive(saved.object)) {
+            for (const undo of saved.undo.reverse()) {
+                try { undo(); } catch (e) { sandboxFail("resume time", e); }
+            }
+        }
+        saved.release();
+        sandboxFrozen.delete(key);
+        sandboxSeen.delete(key);
+    }
+    function sandboxStopTime() {
+        if (!sandboxWants("stopTime")) {
+            for (const [key, saved] of Array.from(sandboxFrozen)) sandboxThaw(key, saved);
+            sandboxSeen.clear();
+            if (sandboxTimeHooked) {
+                for (const hook of sandboxTimeHooks) Interceptor.revert(hook.address);
+                Interceptor.flush();
+                sandboxTimeHooked = false;
+            }
+            return;
+        }
+        ensureWorldGenClasses();
+        const find = WorldGenCoreImage.class("UnityEngine.Object").method("FindObjectsByType", 3);
+        const present = new Set(), scanned = new Set();
+        for (const [assembly, name, freeze] of [
+            ["UnityEngine.Physics2DModule", "UnityEngine.Rigidbody2D", sandboxFreezeBody],
+            ["UnityEngine.AnimationModule", "UnityEngine.Animator", sandboxFreezeAnimator],
+            ["UnityEngine.ParticleSystemModule", "UnityEngine.ParticleSystem", sandboxFreezeParticles]]) {
+            try {
+                const found = find.invoke(Il2Cpp.domain.assembly(assembly).image.class(name).type.object, 0, 0);
+                for (let i = 0; i < found.length; i++) {
+                    try {
+                        const handle = found.get(i).handle, key = String(handle);
+                        present.add(key);
+                        if (!sandboxSeen.has(key) && freeze(new Il2Cpp.Object(handle))) sandboxSeen.add(key);
+                    } catch (e) { sandboxFail("freeze " + name, e); }
+                }
+                scanned.add(name);
+            } catch (e) { sandboxFail("find " + name, e); }
+        }
+        for (const [key, saved] of Array.from(sandboxFrozen)) {
+            if (scanned.has(saved.kind) && !present.has(key)) sandboxThaw(key, saved);
+        }
+        if (scanned.size === 3) for (const key of sandboxSeen) if (!present.has(key)) sandboxSeen.delete(key);
+    }
+    function sandboxBreakAt(x, y, viewW, viewH) {
+        if (!sandboxWants("breakTap")) return { ok: false, error: "tap to break is off" };
+        ensureWorldGenClasses();
+        const unity = (assembly, name) => Il2Cpp.domain.assembly(assembly).image.class(name);
+        const Vec3 = WorldGenCoreImage.class("UnityEngine.Vector3");
+        const Screen = WorldGenCoreImage.class("UnityEngine.Screen");
+        const width = Screen.method("get_width").invoke(), height = Screen.method("get_height").invoke();
+        const ray = Main.class("CameraManager").field("camera").value.method("ScreenPointToRay", 1)
+            .invoke(makeFloatStruct(Vec3, { x: x * width / viewW, y: height - y * height / viewH, z: 0 }));
+        const origin = ray.field("m_Origin").value, dir = ray.field("m_Direction").value;
+        const t = -origin.field("z").value / dir.field("z").value;
+        const wx = origin.field("x").value + dir.field("x").value * t, wy = origin.field("y").value + dir.field("y").value * t;
+        const at = `(${wx.toFixed(2)},${wy.toFixed(2)})`;
+        const colliders = unity("UnityEngine.Physics2DModule", "UnityEngine.Physics2D").method("OverlapCircleAll", 3)
+            .invoke(makeFloatStruct(WorldGenCoreImage.class("UnityEngine.Vector2"), { x: wx, y: wy }), 0.05, -1);
+        const grounds = Main.class("GroundManager"), Obj = WorldGenCoreImage.class("UnityEngine.Object");
+        const destroy = Obj.methods.find((m) => m.name === "Destroy" && m.parameterCount === 1);
+        const live = (o) => !!o && !o.handle.isNull();
+        const done = (what) => { console.log(`[break] ${what} at ${at}`); return { ok: true, removed: what }; };
+        const all = (klass) => Obj.method("FindObjectsByType", 3).invoke(klass.type.object, 0, 0);
+        const seen = [];
+        for (let i = 0; i < colliders.length; i++) {
+            const collider = colliders.get(i), go = collider.method("get_gameObject").invoke();
+            const breakable = getComponentOf(go, Main.class("BreakableGround").type.object);
+            if (live(breakable)) { destroy.invoke(go); return done("BreakableGround"); }
+            const ground = grounds.method("dfx", 1).invoke(collider);
+            seen.push(`${tryGetObjectName(go)}:${live(ground) ? ground.class.name : "no Ground"}`);
+            if (!live(ground) || ground.field("isEntityPart").value) continue;
+            const name = ground.class.name;
+            if (/Platform|Hazard|Gate|Barrier|MovingGround/.test(name)) { destroy.invoke(ground.method("get_gameObject").invoke()); return done(name); }
+        }
+        const liquids = all(Main.class("Liquid"));
+        for (let i = 0; i < liquids.length; i++) {
+            const liquid = new Il2Cpp.Object(liquids.get(i).handle);
+            const edge = (name) => liquid.field(name).value;
+            if (wx >= edge("worldLeftX") && wx <= edge("worldRightX") && wy >= edge("worldBottomY") && wy <= edge("worldTopY") + 0.5) {
+                destroy.invoke(liquid.method("get_gameObject").invoke());
+                return done(liquid.class.name);
+            }
+        }
+        const Tilemap = unity("UnityEngine.TilemapModule", "UnityEngine.Tilemaps.Tilemap");
+        const Solid = unity("UnityEngine.TilemapModule", "UnityEngine.Tilemaps.TilemapCollider2D");
+        for (let i = 0; i < colliders.length; i++) {
+            const host = colliders.get(i).method("get_gameObject").invoke();
+            const found = getComponentOf(host, Tilemap.type.object);
+            if (!live(found) || !live(getComponentOf(host, Solid.type.object))) continue;
+            const map = new Il2Cpp.Object(found.handle), cell = sandboxCell(map, origin, dir);
+            sandboxSetTiles(map, cell.x, cell.y, 1, 1, sandboxNoTiles(1));
+            return done(`tile ${tryGetObjectName(map)} cell ${cell.x},${cell.y}`);
+        }
+        const decor = sandboxDecorAt(all, origin, dir);
+        if (decor) {
+            const name = tryGetObjectName(decor);
+            decor.method("set_enabled").invoke(false);
+            return done(`decoration ${name}`);
+        }
+        const maps = all(Tilemap), cleared = [];
+        for (let i = 0; i < maps.length; i++) {
+            const map = new Il2Cpp.Object(maps.get(i).handle);
+            if (live(getComponentOf(map.method("get_gameObject").invoke(), Solid.type.object))) continue;
+            const cell = sandboxCell(map, origin, dir);
+            sandboxSetTiles(map, cell.x, cell.y, 1, 1, sandboxNoTiles(1));
+            cleared.push(`${tryGetObjectName(map)} ${cell.x},${cell.y}`);
+        }
+        if (cleared.length) return done(`background [${cleared.join(" | ")}]`);
+        console.log(`[break] no removable object at ${at}${seen.length ? "; colliders " + seen.join(", ") : ""}`);
+        return { ok: false, error: "no removable object" };
+    }
+    function sandboxCell(map, origin, dir) {
+        const transform = map.method("get_transform").invoke();
+        const z = transform.method("get_position").invoke().field("z").value;
+        const t = (z - origin.field("z").value) / dir.field("z").value;
+        const local = transform.method("InverseTransformPoint", 1).invoke(makeFloatStruct(WorldGenCoreImage.class("UnityEngine.Vector3"), {
+            x: origin.field("x").value + dir.field("x").value * t, y: origin.field("y").value + dir.field("y").value * t, z }));
+        return { x: Math.floor(local.field("x").value), y: Math.floor(local.field("y").value) };
+    }
+    const sandboxNoTiles = (count) => Il2Cpp.array(Il2Cpp.domain.assembly("UnityEngine.TilemapModule").image.class("UnityEngine.Tilemaps.TileBase"), count);
+    function sandboxSetTiles(map, x, y, width, height, tiles) {
+        const Int3 = WorldGenCoreImage.class("UnityEngine.Vector3Int");
+        map.method("SetTilesBlock", 2).invoke(makeValueStruct(WorldGenCoreImage.class("UnityEngine.BoundsInt"), {
+            m_Position: makeValueStruct(Int3, { m_X: x, m_Y: y, m_Z: 0 }),
+            m_Size: makeValueStruct(Int3, { m_X: width, m_Y: height, m_Z: 1 })
+        }), tiles);
+        const composite = getComponentOf(map.method("get_gameObject").invoke(),
+            Il2Cpp.domain.assembly("UnityEngine.Physics2DModule").image.class("UnityEngine.CompositeCollider2D").type.object);
+        if (composite && !composite.handle.isNull()) new Il2Cpp.Object(composite.handle).method("GenerateGeometry").invoke();
+    }
+    function sandboxDecorAt(all, origin, dir) {
+        const entity = Main.class("Entity").type.object;
+        const ofEntity = (component) => {
+            let node = component.method("get_transform").invoke();
+            for (let n = 0; node && !node.handle.isNull() && n < 12; n++) {
+                const owner = getComponentOf(node.method("get_gameObject").invoke(), entity);
+                if (owner && !owner.handle.isNull()) return true;
+                node = node.method("get_parent").invoke();
+            }
+            return false;
+        };
+        const sorting = WorldGenCoreImage.class("UnityEngine.SortingLayer").method("GetLayerValueFromID", 1);
+        const renderers = all(WorldGenCoreImage.class("UnityEngine.SpriteRenderer"));
+        let best = null;
+        for (let i = 0; i < renderers.length; i++) {
+            const renderer = new Il2Cpp.Object(renderers.get(i).handle);
+            if (!renderer.method("get_enabled").invoke()) continue;
+            const bounds = renderer.method("get_bounds").invoke();
+            const c = bounds.field("m_Center").value, e = bounds.field("m_Extents").value;
+            const t = (c.field("z").value - origin.field("z").value) / dir.field("z").value;
+            const dx = origin.field("x").value + dir.field("x").value * t - c.field("x").value;
+            const dy = origin.field("y").value + dir.field("y").value * t - c.field("y").value;
+            const ex = e.field("x").value, ey = e.field("y").value, area = 4 * ex * ey;
+            if (Math.abs(dx) > ex || Math.abs(dy) > ey || area > 150 || ofEntity(renderer)) continue;
+            const layer = sorting.invoke(renderer.method("get_sortingLayerID").invoke()), order = renderer.method("get_sortingOrder").invoke();
+            if (!best || layer > best.layer || (layer === best.layer && (order > best.order || (order === best.order && area < best.area))))
+                best = { renderer, layer, order, area };
+        }
+        return best && best.renderer;
+    }
+    function sandboxControlsState() {
+        const playing = SANDBOX_CONFIG.enabled && !!Main.class("GameManager").field("playerAlive").value;
+        const flying = playing && !!sandboxFlying();
+        return {
+            fly: flying && !sandboxJoystick(Main.class("GameManager").field("playerHull").value),
+            freecam: playing && !!sandboxWants("freecam"),
+            hideUi: !!sandboxWants("hideUi"),
+            breakTap: playing && !!sandboxWants("breakTap")
+        };
+    }
+    const sandboxBusy = () => sandboxWants("hidePlayer") || sandboxMoving() || sandboxWants("freecam") || sandboxHidden.size || sandboxBodies.size || sandboxCamera
+        || sandboxWants("hideUi") || sandboxHud.size || sandboxWants("stopTime") || sandboxFrozen.size || sandboxTimeHooked;
+    function sandboxTick() {
+        runOnMainThread(() => {
+            for (const [what, step] of [["hide player", sandboxHidePlayer], ["landing", sandboxLand], ["camera release", sandboxCameraRelease], ["hide ui", sandboxHideHud], ["stop time", sandboxStopTime]]) {
+                try { step(); } catch (e) { sandboxFail(what, e); }
+            }
+        }, 1000).catch(() => {});
+        if (!sandboxBusy() && sandboxTimer) { clearInterval(sandboxTimer); sandboxTimer = null; }
+    }
+    function applySandboxMode() {
+        if (sandboxWants("immortal") || sandboxWants("oneTap")) hookSandboxDamage();
+        if (sandboxMoving()) hookSandboxFly();
+        if (sandboxWants("freecam")) hookSandboxCamera();
+        if (sandboxWants("stopTime")) hookSandboxTime();
+        SANDBOX_CONFIG.autoKillNatural = !!sandboxWants("noEnemies");
+        if (!sandboxTimer && sandboxBusy()) { sandboxTimer = setInterval(sandboxTick, 500); sandboxTick(); }
     }
     function ensureEnemyNamed(enemyObj) {
         try {
@@ -11707,7 +14573,7 @@ Il2Cpp.perform(() => {
             const id = cleanString(enemyObj.field("id").value.toString());
             if (!id) return;
             enemyObj.field("enemyName").value = pinObj(Il2Cpp.string(id));
-            console.log(`[enemy] blank enemyName on "${id}" - set to its id so WorldGenerator can spawn it`);
+            console.log(`[enemy] blank enemyName on "${id}" - set to id for WorldGenerator spawn`);
         } catch (e) { console.log("[enemy] ensureEnemyNamed failed: " + e); }
     }
     function resolveEnemy() {
@@ -11722,6 +14588,40 @@ Il2Cpp.perform(() => {
         } else if (reason !== "not_populated") {
             console.log(`[enemy] "${ENEMY_CONFIG.enemyName}" not found (${reason})`);
         }
+    }
+    function applySpawnExtras(spawnedGO, cfg) {
+        const step = (name, fn) => { try { fn(); } catch (e) { console.log(`[enemy] ${name} override FAILED: ${e}`); } };
+        const comp = () => {
+            const c = getComponentOf(spawnedGO, EnemyTypeObject);
+            if (!c || c.handle.isNull()) throw new Error("spawned object has no Enemy component");
+            return c;
+        };
+        if (cfg.knockbackResistance != null) step("knockback resistance", () => {
+            const c = comp();
+            c.field("baseKnockbackResistance").value = cfg.knockbackResistance;
+            c.field("knockbackResistance").value = cfg.knockbackResistance;
+        });
+        if (cfg.boosted) step("boosted", () => { comp().field("boosted").value = true; });
+        if (cfg.bulletSpeed != null) step("bullet speed", () => { comp().field("bulletSpeed").value = cfg.bulletSpeed; });
+        if (cfg.targetRange != null) step("target range", () => {
+            const finder = comp().field("targetFinder").value;
+            for (const axis of ["x", "y"]) finder.field("range").value.field(axis).value = cfg.targetRange;
+        });
+        if (cfg.size != null) step("size", () => {
+            ensureSpriteClasses();
+            const tf = spawnedGO.method("get_transform").invoke();
+            const s = tf.method("get_localScale").invoke();
+            const axis = (n) => s.field(n).value * cfg.size;
+            tf.method("set_localScale").invoke(makeFloatStruct(CoreImage.class("UnityEngine.Vector3"), { x: axis("x"), y: axis("y"), z: s.field("z").value }));
+        });
+        if (cfg.extra) step("extra fields", () => {
+            const rows = componentFieldRows(spawnedGO, true);
+            for (const pair of String(cfg.extra).split(",")) {
+                const [key, raw] = pair.split("=").map((t) => t.trim());
+                if (!key) continue;
+                step(key, () => { if (!writeFieldRows(rows, key, looseNumber(raw))) throw new Error("field not found on enemy"); });
+            }
+        });
     }
     function applyPostSpawnOverrides(spawnedGO, cfg) {
         if (!spawnedGO || spawnedGO.handle.isNull()) return;
@@ -11743,6 +14643,7 @@ Il2Cpp.perform(() => {
                 console.log("[enemy] stat override FAILED: " + e);
             }
         }
+        applySpawnExtras(spawnedGO, cfg);
         if (cfg.forceBroken) {
             try {
                 const scraplashComp = getComponentOf(spawnedGO, ScraplashTypeObject);
@@ -11750,7 +14651,7 @@ Il2Cpp.perform(() => {
                     scraplashComp.field("broken").value = true;
                     if (VERBOSE) console.log("[enemy] forced Scraplash 'broken' flag");
                 } else if (VERBOSE) {
-                    console.log("[enemy] broken flag SKIPPED: spawned entity isn't a Scraplash");
+                    console.log("[enemy] broken flag SKIPPED: spawned entity is not Scraplash");
                 }
             } catch (e) {
                 console.log("[enemy] broken flag FAILED: " + e);
@@ -11831,7 +14732,7 @@ Il2Cpp.perform(() => {
             if (w === cur) continue;
             try { const r = teamSetDeep(e.comp, w, false); DUEL_ASSIGNED.set(key, w); changed++; logTeam(`[duel] ${e.name} -> ${teamRepSummary(r)}`); } catch (err) { logTeam("[duel] team apply FAILED: " + err); }
         }
-        if (changed) logEnemyDuel(() => `[duel] ${changed} enemy team(s) updated - native targeting does the fighting now`);
+        if (changed) logEnemyDuel(() => `[duel] ${changed} enemy team(s) updated ; native targeting active`);
     }
     function auxFrame() {
         auxTicks++;
@@ -11839,7 +14740,7 @@ Il2Cpp.perform(() => {
             const rest = [];
             for (const j of TEAM_JOBS.splice(0)) {
                 if (--j.wait > 0) { rest.push(j); continue; }
-                if (!isLiveEnemyComponent(j.comp, null)) { logTeam("[team] job dropped: the enemy is gone or no longer a live Enemy"); continue; }
+                if (!isLiveEnemyComponent(j.comp, null)) { logTeam("[team] job dropped: enemy no longer valid"); continue; }
                 try { const r = teamSetDeep(j.comp, j.team, j.same); logTeam("[team] applied " + teamRepSummary(r) + " readback=" + JSON.stringify(npcTeamReadback(j.comp))); }
                 catch (e) { logTeam("[team] apply FAILED: " + e); }
             }
@@ -12531,6 +15432,7 @@ Il2Cpp.perform(() => {
                 } catch (err) { NPC.redirectErrors++; }
                 const res = m.invoke(a, b, cc, d, e, f);
                 try { if (!BLK.inSpawn && BLK.override.on && res) blkPostSpawnOverride(res, cc, e); } catch (err) { BLK.lastOverrideError = String(err); }
+                try { if (!BLK.inSpawn && BLK.override.on && BLK.override.beam && res && !res.handle.isNull()) beamOverrideShot(res, b, cc, e); } catch (err) { BLK.lastOverrideError = String(err); }
                 return res;
             };
             R.bulletHook = true;
@@ -12544,7 +15446,7 @@ Il2Cpp.perform(() => {
     function npcEnsureFrameHook() {
         if (NPC.hooks.frame) return;
         const m = GameManager.method("Update", 0);
-        NPC.hooks.frame = Interceptor.attach(m.virtualAddress, { onEnter() { if (NPC.armed || NPC.active) npcFrameTick(); if (TEAM_JOBS.length || ENEMY_DUEL_ENABLED) { try { auxFrame(); } catch (e) {} } } });
+        NPC.hooks.frame = Interceptor.attach(m.virtualAddress, function () { if (NPC.armed || NPC.active) npcFrameTick(); if (TEAM_JOBS.length || ENEMY_DUEL_ENABLED) { try { auxFrame(); } catch (e) {} } });
     }
     function npcFixedEnter() {
         try { if (NPC.active && npcSteerOn()) npcSteerBegin(); }
@@ -12630,7 +15532,7 @@ void probeRestore (GumInvocationContext * ic)
             }
             NPC.fixedHooked = true;
             if (NPC_R.slot) NPC_R.slot.writePointer(comp.handle);
-        } catch (e) { NPC.fixedHooked = false; console.log("[npc] FixedUpdate hook unavailable, driving from the frame tick instead: " + e); }
+        } catch (e) { NPC.fixedHooked = false; console.log("[npc] FixedUpdate hook unavailable, fallback to frame tick: " + e); }
         try {
             const um = k.method("Update", 0);
             const key = String(um.virtualAddress);
@@ -12645,12 +15547,10 @@ void probeRestore (GumInvocationContext * ic)
             const key = String(dm.virtualAddress);
             if (NPC.hooks.deathKey !== key) {
                 if (NPC.hooks.death) { try { NPC.hooks.death.detach(); } catch (e) {} }
-                NPC.hooks.death = Interceptor.attach(dm.virtualAddress, {
-                    onEnter(args) { try { if (NPC.active && NPC.compHandle && args[0].equals(NPC.compHandle)) NPC.puppetDied = true; } catch (e) {} }
-                });
+                NPC.hooks.death = Interceptor.attach(dm.virtualAddress, function (args) { try { if (NPC.active && NPC.compHandle && args[0].equals(NPC.compHandle)) NPC.puppetDied = true; } catch (e) {} });
                 NPC.hooks.deathKey = key;
             }
-        } catch (e) { console.log("[npc] Death hook unavailable (death is then inferred from health): " + e); }
+        } catch (e) { console.log("[npc] Death hook unavailable (death inferred from health): " + e); }
     }
     function npcDetachPuppetHooks() {
         try { if (NPC_R.slot) NPC_R.slot.writePointer(NULL); } catch (e) {}
@@ -12677,7 +15577,7 @@ void probeRestore (GumInvocationContext * ic)
         try { go = fpa.invoke(found.match, makeVector2(px, py + 0.5), rarity, rr.boostArg); }
         finally { sandboxSpawnRequest = null; }
         const comp = go && !go.handle.isNull() ? getComponentOf(go, EnemyTypeObject) : null;
-        if (!comp || comp.handle.isNull()) throw new Error(`spawned "${spawnedName}" but couldn't get its Enemy component`);
+        if (!comp || comp.handle.isNull()) throw new Error(`spawned "${spawnedName}"; Enemy component not found`);
         return { comp, name: spawnedName, rarity: rr.resulting };
     }
     function npcActivate(comp, name) {
@@ -12750,7 +15650,7 @@ void probeRestore (GumInvocationContext * ic)
             NPC.retryCooldown = NPC_RETRY_FRAMES;
             console.log(`[npc] spawn/activate FAILED (${NPC.spawnFailures}/${NPC_MAX_SPAWN_FAILURES}): ${e}`);
             if (NPC.comp) { try { npcRelease("activation failed"); } catch (e2) {} }
-            if (NPC.spawnFailures >= NPC_MAX_SPAWN_FAILURES) { NPC.armed = false; console.log("[npc] too many failures - DISARMED. Fix the cause, then enable again."); }
+            if (NPC.spawnFailures >= NPC_MAX_SPAWN_FAILURES) { NPC.armed = false; console.log("[npc] failure limit reached: disarmed. Re-enable after correcting the cause."); }
         }
     }
     function npcActiveTick() {
@@ -12938,7 +15838,7 @@ void probeRestore (GumInvocationContext * ic)
         const summary = {};
         for (const k of Object.keys(groups)) summary[k] = `${groups[k].length}: ${groups[k].join(", ")}`;
         return { ok: true, count: rows.length, summary, table: lines.join("\n"), rows: want ? rows : undefined,
-            note: "ground = gravity > 0 (left/right only -> arrows + Ability); free-2D = no gravity (-> joystick); +legs = has leg sub-entities. 'hybrid?' / ranged come from bullet-typed fields on the prefab class, a hint only. Override with: npc opts input=arrows|joystick" };
+            note: "ground = gravity > 0 (arrows + Ability); free-2D = no gravity (joystick); +legs = leg sub-entities. hybrid?/ranged: inferred from bullet-typed prefab fields. Override: npc opts input=arrows|joystick" };
     }
     function teamSnap(comp) {
         const o = { readback: {}, lists: {}, layers: {} };
@@ -12963,7 +15863,7 @@ void probeRestore (GumInvocationContext * ic)
         for (const e of liveTrackedEnemies()) pool.push({ name: e.name, comp: e.comp });
         try { for (const ent of dictEntries(GameManager.field("entityDictionary").value)) { const lst = ent.value; if (!npcValid(lst)) continue; const items = lst.field("_items").value, size = lst.field("_size").value; for (let i = 0; i < size; i++) { const c = items.get(i); if (npcValid(c) && EnemyClass.isAssignableFrom(c.class) && !pool.some((p) => p.comp.handle.equals(c.handle))) pool.push({ name: c.class.name, comp: c }); } } } catch (e) {}
         const hit = pool.filter((p) => !(NPC.compHandle && p.comp.handle.equals(NPC.compHandle)) && (!wanted || String(p.name).toLowerCase().includes(wanted.toLowerCase())));
-        if (!hit.length) return { ok: false, error: "no enemy matches (is a run active?)", candidates: pool.map((p) => p.name) };
+        if (!hit.length) return { ok: false, error: "no enemy match (active run required)", candidates: pool.map((p) => p.name) };
         const comp = hit[hit.length - 1].comp, name = hit[hit.length - 1].name;
         const val = npcTeamVal(teamInt), teamConst = teamInt === 1 ? TeamPlayer : (teamInt === 0 ? TeamEnemy : TeamNeutral);
         const out = { ok: true, enemy: name, team: teamInt, steps: [] };
@@ -13024,7 +15924,7 @@ void probeRestore (GumInvocationContext * ic)
         if (on && !TEAM_TRACE.on) {
             const add = (label, m) => {
                 try {
-                    TEAM_TRACE.hooks.push(Interceptor.attach(m.virtualAddress, { onEnter(args) {
+                    TEAM_TRACE.hooks.push(Interceptor.attach(m.virtualAddress, function (args) {
                         try {
                             const who = args[0], t = args[1].toInt32();
                             let nm = "?"; try { nm = new Il2Cpp.Object(who).class.name; } catch (e) {}
@@ -13032,7 +15932,7 @@ void probeRestore (GumInvocationContext * ic)
                             if (TEAM_TRACE.log.length < 200) TEAM_TRACE.log.push(line);
                             console.log(line);
                         } catch (e) {}
-                    } }));
+                    }));
                 } catch (e) { console.log("[team-trace] hook failed " + label + ": " + e); }
             };
             if (R.teamSet) add("Entity.setTeam", R.teamSet);
@@ -13081,7 +15981,7 @@ void probeRestore (GumInvocationContext * ic)
         for (const e of alive.slice(-10)) {
             try { rep.entities.push(teamProbeOne(e.name + (NPC.compHandle && e.comp.handle.equals(NPC.compHandle) ? " (PUPPET)" : ""), e.comp)); } catch (err) { rep.entities.push({ label: e.name, error: String(err) }); }
         }
-        rep.hint = "compare an overridden enemy against PLAYER and against an untouched enemy: every team readback should agree with the intended team; layers should match that team's layer; targetIsPlayer should be false for an enemy on the Player team";
+        rep.hint = "reference: compare overridden enemy to PLAYER and unmodified enemy. Expected: team readbacks and layers match intended team; targetIsPlayer=false on Player team";
         return rep;
     }
     let GameManager;
@@ -13102,10 +16002,11 @@ void probeRestore (GumInvocationContext * ic)
     } catch (err) {
         SUBSYSTEM.player.error = String(err);
         console.log("[-] Player subsystem FAILED to init: " + err);
-        console.log("    (likely an obfuscated field/class name changed - try: fields GameManager)");
+        console.log("    (possible obfuscated rename; command: fields GameManager)");
     }
     if (!(globalThis.CB_SKIP || "").includes("loot")) try { installCompendiumLootHooks(); } catch (err) { console.log("[loot-sync] install FAILED: " + err); }
     if (!(globalThis.CB_SKIP || "").includes("worldplan")) try { installWorldPlanHook(); } catch (err) { console.log("[worldgen] plan hook install FAILED: " + err); }
+    if (!(globalThis.CB_SKIP || "").includes("worldgenlog")) try { installWorldGenLog(); } catch (err) { console.log("[worldgen] loading log install FAILED: " + err); }
     if (!(globalThis.CB_SKIP || "").includes("enemyplan")) try { installEnemyPlanHook(); } catch (err) { console.log("[worldgen] enemy-plan hook install FAILED: " + err); }
     if (!(globalThis.CB_SKIP || "").includes("compguard")) try { installCompendiumCrashGuard(); } catch (err) { console.log("[compendium-guard] install FAILED: " + err); }
     if (!(globalThis.CB_SKIP || "").includes("boost")) try { installBoostTierDataGuard(); } catch (err) { console.log("[boost-tier-guard] install FAILED: " + err); }
@@ -13137,7 +16038,7 @@ void probeRestore (GumInvocationContext * ic)
         const want = cleanString(String(raw)).trim();
         if (!want) return null;
         const arr = InventoryManager.field("itemTypes").value;
-        if (!arr || arr.length === 0) throw new Error("itemTypes not populated yet - enter a run/menu first");
+        if (!arr || arr.length === 0) throw new Error("itemTypes not populated (run/menu load required)");
         const wl = want.toLowerCase().replace(/^id:/, "");
         let byName = null, sub = [];
         for (let i = 0; i < arr.length; i++) {
@@ -13152,7 +16053,7 @@ void probeRestore (GumInvocationContext * ic)
         }
         if (byName) return byName;
         if (sub.length === 1) return sub[0];
-        throw new Error(sub.length > 1 ? `item "${want}" is ambiguous (${sub.length} name matches) - use its id` : `item "${want}" matches no ItemObject id or name`);
+        throw new Error(sub.length > 1 ? `item "${want}" is ambiguous (${sub.length} name matches); id required` : `item "${want}" matches no ItemObject id or name`);
     }
     function describeShallow(obj, depth) {
         try {
@@ -13208,9 +16109,9 @@ void probeRestore (GumInvocationContext * ic)
             const name = cleanStr(parserName) || "cez";
             const method = rewardParserMethods[name];
             if (!method) throw new Error(`unknown/unhooked reward parser "${name}" - known: ${Object.keys(rewardParserMethods).join(", ") || "(none hooked)"}`);
-            if (!JObjectClass) throw new Error("JObject class not resolved - see agent log for why (Newtonsoft.Json.dll assembly name may differ)");
-            if (!RewardsManager) throw new Error("RewardsManager class not resolved - see agent log for why");
-            if (!RandomClass) throw new Error("System.Random class not resolved - see agent log for why");
+            if (!JObjectClass) throw new Error("JObject class not resolved - see agent log (possible Newtonsoft.Json.dll assembly name difference)");
+            if (!RewardsManager) throw new Error("RewardsManager class not resolved - see agent log");
+            if (!RandomClass) throw new Error("System.Random class not resolved - see agent log");
             const prep = prepPromoJson(name, jsonPayload);
             if (prep.itemId) stages.itemId = prep.itemId;
             const parseMethod = JObjectClass.method("Parse", 1);
@@ -13364,18 +16265,18 @@ void probeRestore (GumInvocationContext * ic)
                     return result;
                 };
             } catch (err) {
-                console.log(`[promo] couldn't hook reward parser ${name} (may not exist this build): ${err}`);
+                console.log(`[promo] reward parser hook failed: ${name} (possibly absent in this build): ${err}`);
             }
         }
         try {
             JObjectClass = Il2Cpp.domain.assembly("Newtonsoft.Json").image.class("Newtonsoft.Json.Linq.JObject");
         } catch (err) {
-            console.log("[promo] couldn't resolve JObject (Newtonsoft.Json.dll) - custom reward granting unavailable: " + err);
+            console.log("[promo] JObject unresolved; custom reward grant unavailable: " + err);
         }
         try {
             JArrayClass = Il2Cpp.domain.assembly("Newtonsoft.Json").image.class("Newtonsoft.Json.Linq.JArray");
         } catch (err) {
-            console.log("[promo] couldn't resolve JArray - spoof falls back to per-parser parsing: " + err);
+            console.log("[promo] JArray unresolved; spoof uses per-parser fallback: " + err);
         }
         try {
             const chgM = PromoCodeManager.method("cht", 1);
@@ -13387,7 +16288,7 @@ void probeRestore (GumInvocationContext * ic)
                 return res;
             };
         } catch (err) {
-            console.log("[promo] couldn't hook chg (server reward list parser): " + err);
+            console.log("[promo] chg hook failed (server reward list parser): " + err);
         }
         try {
             RewardsManager = Main.class("RewardsManager");
@@ -13402,19 +16303,19 @@ void probeRestore (GumInvocationContext * ic)
                 return cjkM.invoke(arr);
             };
         } catch (err) {
-            console.log("[promo] couldn't resolve RewardsManager - custom reward granting unavailable: " + err);
+            console.log("[promo] RewardsManager unresolved; custom reward grant unavailable: " + err);
         }
         try {
             RandomClass = Il2Cpp.corlib.class("System.Random");
         } catch (err) {
-            console.log("[promo] couldn't resolve System.Random - custom reward granting unavailable: " + err);
+            console.log("[promo] System.Random unresolved; custom reward grant unavailable: " + err);
         }
         SUBSYSTEM.promo.ready = true;
         console.log("[+] Promo code tracking ready (hooked cev/cew/cex + reward parsers).");
     } catch (err) {
         SUBSYSTEM.promo.error = String(err);
         console.log("[-] Promo code tracking FAILED to init: " + err);
-        console.log("    (try: fields PromoCodeManager - method names may have shifted)");
+        console.log("    (command: fields PromoCodeManager; method names possibly changed)");
     }
     function applyPlayerOverrides(player, hull) {
         const cfg = PLAYER_CONFIG;
@@ -13562,7 +16463,7 @@ void probeRestore (GumInvocationContext * ic)
             }
             if (ok) return m;
         }
-        throw new Error(`couldn't find ${klass.name}.${methodName}(${paramTypeNames.join(", ")}) - overload signature may have changed. ${wanted.length}-param overloads of ${methodName} actually found: ${JSON.stringify(seen)}`);
+        throw new Error(`method not found: ${klass.name}.${methodName}(${paramTypeNames.join(", ")}). ${wanted.length}-param overloads present: ${JSON.stringify(seen)}`);
     }
     const mainThreadJobs = [];
     let mainThreadHookInstalled = false;
@@ -13642,9 +16543,7 @@ void probeRestore (GumInvocationContext * ic)
         for (const className of MAIN_THREAD_TICK_CLASSES) {
             try {
                 const updateMethod = Main.class(className).method("Update", 0);
-                Interceptor.attach(updateMethod.virtualAddress, {
-                    onEnter: () => { watchdogOnFrame(); drain(); drainNaturalKills(); drainTrackedKillQueue(); try { drainBulletOrbits(); } catch (e) {} try { drainBulletDrones(); } catch (e) {} }
-                });
+                Interceptor.attach(updateMethod.virtualAddress, function () { watchdogOnFrame(); try { gxPump(); } catch (e) {} drain(); drainNaturalKills(); drainTrackedKillQueue(); try { drainBulletOrbits(); } catch (e) {} try { drainBulletDrones(); } catch (e) {} try { drainBeams(); } catch (e) {} });
                 hooked.push(className);
             } catch (e) {
                 console.log(`[sprite] couldn't hook ${className}.Update: ${e}`);
@@ -13654,7 +16553,7 @@ void probeRestore (GumInvocationContext * ic)
         ensureWatchdog();
         console.log(`[sprite] main-thread dispatcher hooked via ${hooked.join(", ") || "(none - import will hang!)"}`);
     }
-    try { ensureMainThreadHook(); } catch (e) { console.log("[watchdog] couldn't arm at startup: " + e); }
+    try { ensureMainThreadHook(); } catch (e) { console.log("[watchdog] startup arm failed: " + e); }
     function runOnMainThread(fn, timeoutMs) {
         ensureMainThreadHook();
         const budget = timeoutMs || 5000;
@@ -13665,7 +16564,7 @@ void probeRestore (GumInvocationContext * ic)
                 settled = true;
                 const idx = mainThreadJobs.findIndex((j) => j.fn === fn);
                 if (idx >= 0) mainThreadJobs.splice(idx, 1);
-                reject(new Error(`[stage:mainThreadDispatch] none of ${MAIN_THREAD_TICK_CLASSES.join("/")}.Update fired within ${budget}ms - is the app foregrounded/unpaused?`));
+                reject(new Error(`[stage:mainThreadDispatch] none of ${MAIN_THREAD_TICK_CLASSES.join("/")}.Update fired within ${budget}ms (app must be foreground and unpaused)`));
             }, budget);
             mainThreadJobs.push({
                 fn,
@@ -13684,9 +16583,9 @@ void probeRestore (GumInvocationContext * ic)
         Vector2Class = CoreImage.class("UnityEngine.Vector2");
         Vector4Class = CoreImage.class("UnityEngine.Vector4");
         try { TextureFormatRGBA32 = CoreImage.class("UnityEngine.TextureFormat").field("RGBA32").value; }
-        catch (e) { console.log("[sprite] couldn't resolve TextureFormat.RGBA32 const, using raw 4: " + e); }
+        catch (e) { console.log("[sprite] TextureFormat.RGBA32 unresolved, raw value 4 used: " + e); }
         try { SpriteMeshTypeFullRect = CoreImage.class("UnityEngine.SpriteMeshType").field("FullRect").value; }
-        catch (e) { console.log("[sprite] couldn't resolve SpriteMeshType.FullRect const, using raw 0: " + e); }
+        catch (e) { console.log("[sprite] SpriteMeshType.FullRect unresolved, raw value 0 used: " + e); }
     }
     function makeFloatStruct(klass, fieldValues) {
         const size = Math.max(klass.valueTypeSize, 4);
@@ -14045,6 +16944,12 @@ void probeRestore (GumInvocationContext * ic)
             try { return { ok: true, ...fontHolder(trimmed.slice(6).split("/")) }; }
             catch (e) { return { ok: false, error: String(e.message || e) }; }
         }
+        if (trimmed.indexOf("Game/") === 0) {
+            const segs = trimmed.slice(5).split("/");
+            if (segs[0] === "Resources") return resolveUiSpritePath(segs.map(gxDec).join("/"));
+            try { return { ok: true, ...gxHolder(segs) }; }
+            catch (e) { return { ok: false, error: String(e.message || e) }; }
+        }
         if (trimmed.indexOf("Assets/") === 0) {
             return assetResolve(trimmed.slice(7).split("/").map(assetSegDecode));
         }
@@ -14058,18 +16963,18 @@ void probeRestore (GumInvocationContext * ic)
         const cls = findClassAnyAssembly(className);
         if (!cls) return { ok: false, error: `class "${className}" not found in any loaded assembly` };
         const singletonField = findSingletonField(cls);
-        if (!singletonField) return { ok: false, error: `"${className}" has no recognized static singleton field (tried ${SINGLETON_FIELD_CANDIDATES.join(", ")}) - not a singleton manager?` };
+        if (!singletonField) return { ok: false, error: `"${className}" has no recognized static singleton field (tried ${SINGLETON_FIELD_CANDIDATES.join(", ")}) ; class may not be a singleton manager` };
         let inst;
         try { inst = cls.field(singletonField).value; }
         catch (e) { return { ok: false, error: `"${className}" has no static "${singletonField}" field` }; }
-        if (!inst || inst.handle.isNull()) return { ok: false, error: `${className}.instance is null right now - that manager may only be loaded while its menu/tab is open` };
+        if (!inst || inst.handle.isNull()) return { ok: false, error: `${className}.instance is null (manager may require its menu/tab open)` };
         let field;
         try { field = inst.field(fieldName); }
         catch (e) { return { ok: false, error: `"${className}" has no field "${fieldName}"` }; }
         const typeName = (field.type && field.type.name) || "";
         const isArray = typeName.endsWith("[]");
         if (!typeName.includes("Sprite")) return { ok: false, error: `${className}.${fieldName} is type "${typeName}", not a Sprite` };
-        if (idxStr !== undefined && !isArray) return { ok: false, error: `${className}.${fieldName} isn't an array - drop the [${idxStr}]` };
+        if (idxStr !== undefined && !isArray) return { ok: false, error: `${className}.${fieldName} is not an array; remove index [${idxStr}]` };
         if (idxStr === undefined && isArray) return { ok: false, error: `${className}.${fieldName} is a Sprite[] - specify an index, e.g. ${fieldName}[0]` };
         const label = `${className}.${fieldName}${idxStr !== undefined ? `[${idxStr}]` : ""}`;
         if (isArray) {
@@ -14105,7 +17010,7 @@ void probeRestore (GumInvocationContext * ic)
     }
     function assetWorlds() {
         const arr = Main.class("RoomManager").field("allWorldObjects").value;
-        if (!assetHas(arr)) throw new Error("RoomManager.allWorldObjects is null - enter the menu/a run first");
+        if (!assetHas(arr)) throw new Error("RoomManager.allWorldObjects is null (menu/run load required)");
         const out = [];
         for (let i = 0; i < arr.length; i++) {
             const world = arr.get(i);
@@ -14127,7 +17032,7 @@ void probeRestore (GumInvocationContext * ic)
     function assetLiveTiles(visualIndex) {
         const visuals = Il2Cpp.gc.choose(Main.class("WorldVisual"));
         const visual = visuals[visualIndex];
-        if (!visual) throw new Error("no live WorldVisual - start a run first");
+        if (!visual) throw new Error("no live WorldVisual (active run required)");
         const list = visual.field("runtimeTiles").value;
         if (!assetHas(list)) return [];
         const items = assetArray(list, "_items"), size = list.field("_size").value;
@@ -14201,20 +17106,20 @@ void probeRestore (GumInvocationContext * ic)
             const cls = findClassAnyAssembly(className), singleton = cls && findSingletonField(cls);
             if (!singleton) throw new Error(`"${className}" has no singleton instance`);
             const inst = cls.field(singleton).value;
-            if (!assetHas(inst)) throw new Error(`${className} isn't loaded right now (open its menu/scene first)`);
+            if (!assetHas(inst)) throw new Error(`${className} not loaded (menu/scene load required)`);
             let comp = inst.field(fieldName).value;
             if (idx !== undefined) comp = assetHas(comp) ? comp.get(+idx) : null;
             if (!assetHas(comp)) throw new Error(`${className}.${fieldName}${idx !== undefined ? "[" + idx + "]" : ""} is empty`);
             return { label: `${className}.${fieldName}${idx !== undefined ? "[" + idx + "]" : ""}`, get: () => comp.method("get_sprite", 0).invoke(), set: (s) => comp.method("set_sprite", 1).invoke(s) };
         } else if (kind === "Tap") {
             const hit = tapHits.get(r[0]);
-            if (!hit) throw new Error("that tap result is gone - TAP TO IDENTIFY again");
+            if (!hit) throw new Error("tap result expired; repeat TAP TO IDENTIFY");
             return tapHolderFor(hit);
         } else if (kind === "Sprites") {
             const [texture, key] = r;
             const sprite = loadedSpriteIndex && loadedSpriteIndex.byKey.get(texture + "\u0001" + key);
-            if (!sprite) throw new Error("loaded-sprite list isn't built - open Sprites in the browser first");
-            return { label: `${texture}/${key}`, readOnly: true, get: () => sprite, set: () => { throw new Error("loaded sprites have no holder, so they are read-only (preview/export); edit the World/Item/Enemy/Images entry that uses it"); } };
+            if (!sprite) throw new Error("loaded-sprite list not built (open Sprites in browser)");
+            return { label: `${texture}/${key}`, readOnly: true, get: () => sprite, set: () => { throw new Error("loaded sprite has no holder: read-only (preview/export). Edit via its World/Item/Enemy/Images entry."); } };
         }
         throw new Error("unknown asset path " + segs.join("/"));
     }
@@ -14353,16 +17258,16 @@ void probeRestore (GumInvocationContext * ic)
             const label = "Atlas/" + group + "/" + texture + "/" + key;
             const why = "atlas sprites are read-only: the atlas textures are ASTC-compressed and GPU-only, so pixels can't be patched in place; edit the World/Item/Enemy/Images entry that uses the sprite (import still works there)";
             return ro(label, () => {
-                if (!loadedSpriteIndex) throw new Error("loaded-sprite list isn't built - open Atlas in the browser first");
+                if (!loadedSpriteIndex) throw new Error("loaded-sprite list not built (open Atlas in browser)");
                 if (key === "@whole") {
                     const first = loadedSpriteIndex.groups.get(texture);
                     const sp = first && first.length ? loadedSpriteIndex.byKey.get(texture + "\u0001" + first[0]) : null;
                     const tex = sp && sp.method("get_texture", 0).invoke();
-                    if (!assetHas(tex)) throw new Error("atlas texture for " + texture + " isn't available (refresh the Atlas folder)");
+                    if (!assetHas(tex)) throw new Error("atlas texture for " + texture + " unavailable (refresh Atlas folder)");
                     return tapSpriteFromTexture(tex);
                 }
                 const sp = loadedSpriteIndex.byKey.get(texture + "\u0001" + key);
-                if (!sp) throw new Error("sprite " + key + " isn't in the loaded list (refresh the Atlas folder)");
+                if (!sp) throw new Error("sprite " + key + " not in loaded list (refresh Atlas folder)");
                 return sp;
             }, why);
         }
@@ -14377,7 +17282,7 @@ void probeRestore (GumInvocationContext * ic)
             return ro(label, () => {
                 const idx = FILE_STORE.index.get(lk);
                 const row = idx && idx.byKey.get(key);
-                if (!row) throw new Error(label + " isn't in the loaded list (open the folder again / REFRESH)");
+                if (!row) throw new Error(label + " not in loaded list (REFRESH)");
                 const o = row.obj;
                 if (!def || !def.preview) throw new Error(lk + " assets have no image preview (info only: " + (row.info || row.name) + ")");
                 let tex = null;
@@ -14387,7 +17292,7 @@ void probeRestore (GumInvocationContext * ic)
                 else if (def.preview === "particle") tex = texOf(o, "ParticleSystem");
                 if (!assetHas(tex)) throw new Error(label + " has no texture to show");
                 return tapSpriteFromTexture(tex);
-            }, "loaded assets are preview / export only for now");
+            }, "loaded assets: preview/export only");
         }
         throw new Error("unknown file root " + kind);
     }
@@ -14397,15 +17302,22 @@ void probeRestore (GumInvocationContext * ic)
         if (segs[0] === "Assets") segs = segs.slice(1);
         if (segs[0] === FILE_ROOT_FOR_AUDIO) segs = segs.slice(1);
         else if (segs[0] === "Loaded" && segs[1] === "audio") segs = segs.slice(2);
-        if (!segs.length) throw new Error('audio path should look like Assets/Audio/<clip name> (pick one with BROWSE)');
+        if (!segs.length) throw new Error('audio path should look like Assets/Audio/<clip name> (use BROWSE)');
         return segs[segs.length - 1];
     }
     async function audioRow(pathStr) {
+        if (String(pathStr || "").trim().indexOf("Game/") === 0) {
+            const walk = gxNode(String(pathStr).trim().slice(5).split("/").map(gxDec));
+            const found = await runOnMainThread(() => { let s = walk.next(); while (!s.done) s = walk.next(); return s.value; }, 60000);
+            if (found.t !== "audio") throw new Error(pathStr + " is not an AudioClip");
+            const name = tryGetObjectName(found.v) || "clip";
+            return { name, key: name, obj: found.v, info: "" };
+        }
         const key = audioKeyFromPath(pathStr);
         const idx = await fileScan("audio");
         if (idx.missing) throw new Error(idx.missing + " not found in this build");
         const row = idx.byKey.get(key) || idx.rows.find((r) => r.name === key);
-        if (!row) throw new Error('no loaded AudioClip named "' + key + '" (clips only exist while something has loaded them; REFRESH the Audio folder)');
+        if (!row) throw new Error('no loaded AudioClip named "' + key + '" (only loaded clips are listed; REFRESH Audio folder)');
         return row;
     }
     let audioPlaying = null;
@@ -14425,7 +17337,7 @@ void probeRestore (GumInvocationContext * ic)
     function wavDecode(buf) {
         const dv = new DataView(buf);
         const tag = (o) => String.fromCharCode(dv.getUint8(o), dv.getUint8(o + 1), dv.getUint8(o + 2), dv.getUint8(o + 3));
-        if (buf.byteLength < 44 || tag(0) !== "RIFF" || tag(8) !== "WAVE") throw new Error("not a RIFF/WAVE file (export from your editor as 16-bit PCM .wav)");
+        if (buf.byteLength < 44 || tag(0) !== "RIFF" || tag(8) !== "WAVE") throw new Error("not a RIFF/WAVE file (required: 16-bit PCM .wav)");
         let o = 12, fmt = null, data = null;
         while (o + 8 <= buf.byteLength) {
             const id = tag(o), size = dv.getUint32(o + 4, true);
@@ -14472,7 +17384,7 @@ void probeRestore (GumInvocationContext * ic)
         if (!(info.size > 0 && info.size < 400e6)) bad.push("size " + info.size);
         if (!(info.frequency >= 4000 && info.frequency <= 192000)) bad.push("frequency " + info.frequency);
         if (!(info.channels >= 1 && info.channels <= 8)) bad.push("channels " + info.channels);
-        if (bad.length) throw new Error("native AudioClip field(s) look wrong: " + bad.join(", ") + ". If the game was updated, re-run probes/probe5-audio.js");
+        if (bad.length) throw new Error("native AudioClip field(s) invalid: " + bad.join(", ") + ". After a game update, run probes/probe5-audio.js");
         return info;
     }
     const APK_INDEX = {}, RES_AT = {};
@@ -14511,7 +17423,7 @@ void probeRestore (GumInvocationContext * ic)
         for (const apk of apkCandidates()) {
             let ent; try { ent = apkIndex(apk).get("assets/bin/Data/" + res); } catch (e) { tried.push(apk + ": " + e.message); continue; }
             if (!ent) { tried.push(apk + ": no assets/bin/Data/" + res); continue; }
-            if (ent.method !== 0) throw new Error(res + " is compressed inside the APK, cannot read it in place");
+            if (ent.method !== 0) throw new Error(res + " is compressed in APK; in-place read unavailable");
             const h = new DataView(readAt(apk, ent.lho, 30));
             if (h.getUint32(0, true) !== 0x04034b50) throw new Error("bad zip local header for " + res);
             return (RES_AT[res] = { apk, start: ent.lho + 30 + h.getUint16(26, true) + h.getUint16(28, true) });
@@ -14630,7 +17542,7 @@ void probeRestore (GumInvocationContext * ic)
     const IMPORT_DIAG = { on: false, seen: [] };
     function installImportHook(api) {
         if (IMPORT_HOOKED) return;
-        Interceptor.attach(api.base.add(FMOD_FN.soundWorker[0]), { onEnter(args) {
+        Interceptor.attach(api.base.add(FMOD_FN.soundWorker[0]), function (args) {
             try {
                 if (IMPORT_DIAG.on && IMPORT_DIAG.seen.length < 6) { try { IMPORT_DIAG.seen.push({ name: shown(asciiAt(args[1], 24)), size: args[4].toInt32() >>> 0, offset: args[5].isNull() ? null : u64(args[5]), mode: "0x" + (args[2].toInt32() >>> 0).toString(16), clip: String(args[3]) }); } catch (e) {} }
                 if (!IMPORT_OV.size || args[5].isNull()) return;
@@ -14640,7 +17552,7 @@ void probeRestore (GumInvocationContext * ic)
                 args[1] = ov.bank; args[2] = ptr(args[2].toInt32() | 0x800); args[4] = ptr(ov.bankSize);
                 args[5].writeU32(0); args[5].add(4).writeU32(0);
             } catch (e) {}
-        } });
+        });
         IMPORT_HOOKED = true;
     }
     function soundCheck(F, inst) {
@@ -14675,7 +17587,7 @@ void probeRestore (GumInvocationContext * ic)
                 done.push(className);
             } catch (e) { lastErr = e; }
         }
-        if (!done.length) throw new Error("couldn't install the unguarded dispatcher: " + lastErr);
+        if (!done.length) throw new Error("unguarded dispatcher install failed: " + lastErr);
         freeHooked = true; console.log("[audio] unguarded dispatcher installed on " + done.join(", ") + " Update");
     }
     function runOnMainThreadFree(fn, timeoutMs) {
@@ -14683,7 +17595,7 @@ void probeRestore (GumInvocationContext * ic)
         const budget = timeoutMs || 5000;
         return new Promise((resolve, reject) => {
             let settled = false;
-            const timer = setTimeout(() => { if (settled) return; settled = true; const i = freeJobs.findIndex((j) => j.fn === fn); if (i >= 0) freeJobs.splice(i, 1); reject(new Error("the unguarded dispatcher did not run within " + budget + "ms - is the app foregrounded/unpaused?")); }, budget);
+            const timer = setTimeout(() => { if (settled) return; settled = true; const i = freeJobs.findIndex((j) => j.fn === fn); if (i >= 0) freeJobs.splice(i, 1); reject(new Error("the unguarded dispatcher did not run within " + budget + "ms (app must be foreground and unpaused)")); }, budget);
             freeJobs.push({ fn, resolve: (v) => { if (!settled) { settled = true; clearTimeout(timer); resolve(v); } }, reject: (e) => { if (!settled) { settled = true; clearTimeout(timer); reject(e); } } });
         });
     }
@@ -14783,14 +17695,14 @@ void probeRestore (GumInvocationContext * ic)
                 let why = api.why, d = null;
                 if (api.fn) { try { d = await runOnMainThread(() => fmodDecode(api.fn, bytes), 30000); } catch (e) { why = String(e.message || e); } }
                 if (d) return { ok: true, name, ext: "wav", base64: b64encode(fmodWavFile(d)), seconds: +(d.samples / d.hz).toFixed(3), frequency: d.hz, channels: d.channels, bits: d.bits };
-                return { ok: true, name, ext: "fsb", base64: b64encode(bytes), note: "FMOD decode unavailable (" + why + "); this is the raw bank - run tools/fsb2wav.py to get the WAV", frequency: info.frequency, channels: info.channels, source: info.resource + " @ " + info.offset };
+                return { ok: true, name, ext: "fsb", base64: b64encode(bytes), note: "FMOD decode unavailable (" + why + "); raw bank output; convert with tools/fsb2wav.py", frequency: info.frequency, channels: info.channels, source: info.resource + " @ " + info.offset };
             } catch (e) { return { ok: false, error: String(e.message || e) }; }
         },
         async audioImport(pathStr, base64Wav) {
             try {
-                const api = fmodApi(); if (!api.fn) throw new Error("FMOD isn't usable (" + api.why + "), import needs it");
+                const api = fmodApi(); if (!api.fn) throw new Error("FMOD unusable (" + api.why + "), import needs it");
                 const row = await audioRow(pathStr), info = audioNativeInfo(row.obj);
-                if (!FSB_HZ[info.frequency] || info.channels > 2) throw new Error("this clip's format (" + info.frequency + " Hz, " + info.channels + " ch) can't be rebuilt");
+                if (!FSB_HZ[info.frequency] || info.channels > 2) throw new Error("this clip's format (" + info.frequency + " Hz, " + info.channels + " ch) rebuild unsupported");
                 const dec = wavDecode(b64decode(base64Wav));
                 const pcm = audioConvert(dec, info.frequency, info.channels), samples = pcm.length / info.channels, seconds = +(samples / info.frequency).toFixed(4);
                 if (!(samples > 0)) throw new Error("WAV holds no audio frames");
@@ -14803,20 +17715,20 @@ void probeRestore (GumInvocationContext * ic)
                         tried.push(shdr + ": decoded but differs (" + d.samples + " samples, " + d.channels + " ch, " + d.hz + " Hz)");
                     } catch (e) { tried.push(shdr + ": " + (e.message || e)); }
                 }
-                if (!bank) throw new Error("the game's FMOD did not accept the rebuilt bank (" + tried.join("; ") + ")");
+                if (!bank) throw new Error("rebuilt bank rejected by FMOD (" + tried.join("; ") + ")");
                 const mem = Memory.alloc(bank.byteLength); mem.writeByteArray(bank);
                 const key = info.offset + "|" + info.size, prev = IMPORT_OV.get(key);
                 const ov = { resource: info.resource, bank: mem, bankSize: bank.byteLength, hits: 0, origSeconds: prev ? prev.origSeconds : row.obj.handle.add(0x10).readPointer().add(0x38).readFloat() };
                 IMPORT_OV.set(key, ov); installImportHook(api);
                 let r; const clips = await audioSiblings(row, info); try { r = await runOnMainThreadFree(() => audioReloadMany(api.fn, clips, seconds, info), 60000); } catch (e) { IMPORT_OV.delete(key); throw e; }
-                return { ok: true, clip: row.name, seconds, hz: info.frequency, channels: info.channels, livesoundReplaced: r.replaced, clipObjects: clips.length, hookHits: ov.hits, diag: r.diag, note: r.replaced ? "the clip now plays the imported audio (until the game restarts; RESTORE puts the original back)" : "installed, but the live sound was not recreated; the clip will use the new audio the next time the game loads it" };
+                return { ok: true, clip: row.name, seconds, hz: info.frequency, channels: info.channels, livesoundReplaced: r.replaced, clipObjects: clips.length, hookHits: ov.hits, diag: r.diag, note: r.replaced ? "imported audio active until game restart (RESTORE reverts)" : "installed; live sound not recreated. Effective on next clip load." };
             } catch (e) { return { ok: false, error: String(e.message || e) }; }
         },
         async audioRestore(pathStr) {
             try {
-                const api = fmodApi(); if (!api.fn) throw new Error("FMOD isn't usable (" + api.why + ")");
+                const api = fmodApi(); if (!api.fn) throw new Error("FMOD unusable (" + api.why + ")");
                 const row = await audioRow(pathStr), info = audioNativeInfo(row.obj), key = info.offset + "|" + info.size, ov = IMPORT_OV.get(key);
-                if (!ov) throw new Error("this clip has no imported audio to restore");
+                if (!ov) throw new Error("no imported audio on this clip");
                 IMPORT_OV.delete(key);
                 const clips = await audioSiblings(row, info), r = await runOnMainThreadFree(() => audioReloadMany(api.fn, clips, ov.origSeconds, info), 60000);
                 return { ok: true, clip: row.name, restored: r.replaced, clipObjects: clips.length };
@@ -14875,7 +17787,7 @@ void probeRestore (GumInvocationContext * ic)
         }
         if (root === "Live") {
             const visuals = Il2Cpp.gc.choose(Main.class("WorldVisual"));
-            if (visuals.length === 0) return { ok: false, error: "no live WorldVisual - start a run first" };
+            if (visuals.length === 0) return { ok: false, error: "no live WorldVisual (active run required)" };
             const [v, t] = rest;
             if (v === undefined) return ok("visual-list", visuals.map((_, i) => dir(String(i), `world visual ${i}  [${assetLiveTiles(i).length} tiles]`)));
             const tiles = assetLiveTiles(+v);
@@ -14893,7 +17805,7 @@ void probeRestore (GumInvocationContext * ic)
             }
             const cls = findClassAnyAssembly(className), singleton = cls && findSingletonField(cls);
             const inst = singleton && cls.field(singleton).value;
-            if (!assetHas(inst)) return { ok: false, error: `${className} isn't loaded right now (open its menu/scene first)` };
+            if (!assetHas(inst)) return { ok: false, error: `${className} not loaded (menu/scene load required)` };
             const arr = assetArray(inst, fieldName);
             if (!arr) return { ok: false, error: `${className}.${fieldName} is empty` };
             const nodes = [];
@@ -14915,7 +17827,7 @@ void probeRestore (GumInvocationContext * ic)
         if (root === "Sprites") {
             if (!loadedSpriteIndex) {
                 assetScanLoadedSprites().catch((e) => console.log("[assets] loaded-sprite scan failed: " + e));
-                return ok("scanning", [dir("(scanning)", "scanning loaded sprites - go up and open Sprites again in a few seconds")]);
+                return ok("scanning", [dir("(scanning)", "scanning loaded sprites; reopen Sprites after scan")]);
             }
             const [texture] = rest;
             if (!texture) return ok("texture-list", [...loadedSpriteIndex.groups.keys()].sort().map((t) => dir(t, `${t}  [${loadedSpriteIndex.groups.get(t).length}]`)));
@@ -14998,7 +17910,7 @@ void probeRestore (GumInvocationContext * ic)
             if (!segments || segments.length === 0) return { ok: true, transform: rootTransform };
             const relPath = segments.join("/");
             const t = rootTransform.method("Find", 1).invoke(Il2Cpp.string(relPath));
-            if (!t || t.handle.isNull()) return { ok: false, error: `part path "${relPath}" not found under ${enemyName}'s model (hierarchy may have changed - BROWSE again to refresh)` };
+            if (!t || t.handle.isNull()) return { ok: false, error: `part path "${relPath}" not found under ${enemyName}'s model (possible hierarchy change; BROWSE to refresh)` };
             return { ok: true, transform: t };
         } catch (err) {
             return { ok: false, error: String(err) };
@@ -15063,7 +17975,7 @@ void probeRestore (GumInvocationContext * ic)
         if (built.error) return { ok: false, error: built.error };
         const node = pathRest.length === 0 ? built.tree : findTreeNode(built.tree, pathRest);
         const rarityLabel = itemGameAssetRarityLabel(rarity);
-        if (!node) return { ok: false, error: `part path "${pathRest.join("/")}" not found under ${resolvedItemName}'s${rarityLabel} model (BROWSE again to refresh if the model changed)` };
+        if (!node) return { ok: false, error: `part path "${pathRest.join("/")}" not found under ${resolvedItemName}'s${rarityLabel} model (BROWSE to refresh)` };
         const slotPrefix = (rarity === null || rarity === undefined) ? [] : [String(rarity)];
         const nodes = [];
         if (node.hasSprite) {
@@ -15084,7 +17996,7 @@ void probeRestore (GumInvocationContext * ic)
                 });
             }
         }
-        if (nodes.length === 0) return { ok: false, error: `no sprite-bearing parts under ${resolvedItemName}${rarityLabel ? "/" + rarityLabel.trim() : ""}${pathRest.length ? "/" + pathRest.join("/") : ""} - this model may use meshes/line renderers here instead of sprites, or have no model set` };
+        if (nodes.length === 0) return { ok: false, error: `no sprite-bearing parts under ${resolvedItemName}${rarityLabel ? "/" + rarityLabel.trim() : ""}${pathRest.length ? "/" + pathRest.join("/") : ""} ; model may use meshes/line renderers, or none is set` };
         return { ok: true, level: "item-game-asset", nodes };
     }
     function resolveItemPartTransform(itemName, rarity, segments) {
@@ -15097,7 +18009,7 @@ void probeRestore (GumInvocationContext * ic)
             if (!segments || segments.length === 0) return { ok: true, transform: rootTransform };
             const relPath = segments.join("/");
             const t = rootTransform.method("Find", 1).invoke(Il2Cpp.string(relPath));
-            if (!t || t.handle.isNull()) return { ok: false, error: `part path "${relPath}" not found under ${itemName}'s${itemGameAssetRarityLabel(rarity)} model (hierarchy may have changed - BROWSE again to refresh)` };
+            if (!t || t.handle.isNull()) return { ok: false, error: `part path "${relPath}" not found under ${itemName}'s${itemGameAssetRarityLabel(rarity)} model (possible hierarchy change; BROWSE to refresh)` };
             return { ok: true, transform: t };
         } catch (err) {
             return { ok: false, error: String(err) };
@@ -15403,21 +18315,27 @@ void probeRestore (GumInvocationContext * ic)
     const READPIXELS_RESOLVED = { how: null, offset: null, hits: null, error: null };
     function resolveReadPixelsInternal(libunity) {
         const sigBytes = READPIXELS_SIG.split(" ").map((h) => parseInt(h, 16));
+        const unlock = (r) => { if (r && r.protection[0] !== "r") Memory.protect(r.base, r.size, "r-x"); };
+        const hint = libunity.base.add(READPIXELS_INTERNAL_OFFSET);
+        let protection = "unmapped", atHint;
         try {
-            const at = libunity.base.add(READPIXELS_INTERNAL_OFFSET);
-            const got = new Uint8Array(at.readByteArray(sigBytes.length));
+            const range = Process.findRangeByAddress(hint);
+            if (range) protection = range.protection;
+            unlock(range);
+            const got = new Uint8Array(hint.readByteArray(sigBytes.length));
             if (sigBytes.every((b, i) => got[i] === b)) {
                 READPIXELS_RESOLVED.how = "literal-verified"; READPIXELS_RESOLVED.offset = "0x" + READPIXELS_INTERNAL_OFFSET.toString(16); READPIXELS_RESOLVED.hits = 1;
-                return at;
+                return hint;
             }
-        } catch (e) {}
-        console.log(`[sprite] ReadPixels hint 0x${READPIXELS_INTERNAL_OFFSET.toString(16)} did not verify - falling back to the (slow) libunity scan; update READPIXELS_INTERNAL_OFFSET from the log line below`);
+            atHint = hex8(hint, 8);
+        } catch (e) { atHint = String(e.message || e); }
+        console.log(`[sprite] ReadPixels hint 0x${READPIXELS_INTERNAL_OFFSET.toString(16)} verification failed; libunity scan fallback. Update READPIXELS_INTERNAL_OFFSET from scan result.`);
         const scanT0 = Date.now();
         const hits = [];
         let scanErr = null;
         try {
-            for (const r of libunity.enumerateRanges("r-x")) {
-                try { for (const h of Memory.scanSync(r.base, r.size, READPIXELS_SIG)) hits.push(h.address); }
+            for (const r of libunity.enumerateRanges("--x")) {
+                try { unlock(r); for (const h of Memory.scanSync(r.base, r.size, READPIXELS_SIG)) hits.push(h.address); }
                 catch (e) { scanErr = String(e); }
             }
         } catch (e) { scanErr = String(e); }
@@ -15425,19 +18343,12 @@ void probeRestore (GumInvocationContext * ic)
         if (hits.length === 1) {
             READPIXELS_RESOLVED.how = "prologue-scan";
             READPIXELS_RESOLVED.offset = "0x" + hits[0].sub(libunity.base).toString(16);
-            console.log(`[sprite] ReadPixels internal found by prologue scan at libunity+${READPIXELS_RESOLVED.offset} in ${Date.now() - scanT0} ms (last-known hint was 0x${READPIXELS_INTERNAL_OFFSET.toString(16)}) - put this offset in READPIXELS_INTERNAL_OFFSET`);
+            console.log(`[sprite] ReadPixels internal found by prologue scan at libunity+${READPIXELS_RESOLVED.offset} in ${Date.now() - scanT0} ms (previous hint: 0x${READPIXELS_INTERNAL_OFFSET.toString(16)}) ; update READPIXELS_INTERNAL_OFFSET`);
             return hits[0];
         }
-        if (hits.length > 1) throw new Error(`ReadPixels prologue matched ${hits.length} places in libunity.so - refusing to guess`);
-        try {
-            const at = libunity.base.add(READPIXELS_INTERNAL_OFFSET);
-            const got = new Uint8Array(at.readByteArray(sigBytes.length));
-            if (sigBytes.every((b, i) => got[i] === b)) {
-                READPIXELS_RESOLVED.how = "literal-verified"; READPIXELS_RESOLVED.offset = "0x" + READPIXELS_INTERNAL_OFFSET.toString(16);
-                return at;
-            }
-        } catch (e) {}
-        throw new Error("ReadPixels prologue not found in libunity.so" + (scanErr ? " (scan error: " + scanErr + ")" : "") + " - the engine function changed; re-derive it with the old/new libunity diff");
+        let build = "unreadable";
+        try { build = hex8(libunity.base.add(0x308 + 16), 8); } catch (e) {}
+        throw new Error(`ReadPixels not found in libunity.so: ${hits.length} matches, build-id ${build} (known ${FMOD_BUILD}), hint: ${protection}: ${atHint}${scanErr ? ", scan error: " + scanErr : ""}`);
     }
     function resolveClassWithMember(qualifiedName, hasMember) {
         const tried = [];
@@ -15512,11 +18423,11 @@ void probeRestore (GumInvocationContext * ic)
         if (!sprite || sprite.handle.isNull()) throw { ok: false, experimental: true, error: "no sprite set on this slot" };
         let texture;
         try { texture = sprite.method("get_texture", 0).invoke(); }
-        catch (e) { throw { ok: false, experimental: true, error: "couldn't read sprite.texture: " + e }; }
+        catch (e) { throw { ok: false, experimental: true, error: "sprite.texture read failed: " + e }; }
         if (!texture || texture.handle.isNull()) throw { ok: false, experimental: true, error: "sprite has no texture" };
         let rect;
         try { rect = sprite.method("get_rect", 0).invoke(); }
-        catch (e) { throw { ok: false, experimental: true, error: "couldn't read sprite.rect: " + e }; }
+        catch (e) { throw { ok: false, experimental: true, error: "sprite.rect read failed: " + e }; }
         const hasCustomRegionForSizing = !!(regionOverride && regionOverride.width > 0 && regionOverride.height > 0);
         const requestedDim = hasCustomRegionForSizing
             ? Math.max(regionOverride.width, regionOverride.height)
@@ -15539,7 +18450,7 @@ void probeRestore (GumInvocationContext * ic)
                 texWidthForBlit = texture.method("get_width", 0).invoke();
                 texHeightForBlit = texture.method("get_height", 0).invoke();
             } catch (e) {
-                throw { ok: false, experimental: true, nativeReadback: true, error: "couldn't read source texture dimensions before native readback: " + e };
+                throw { ok: false, experimental: true, nativeReadback: true, error: "source texture dimension read failed: " + e };
             }
             let destWidth = texWidthForBlit, destHeight = texHeightForBlit;
             const cap = cleanNum(maxDim);
@@ -15560,24 +18471,24 @@ void probeRestore (GumInvocationContext * ic)
             texWidth = texture.method("get_width", 0).invoke();
             texHeight = texture.method("get_height", 0).invoke();
         } catch (e) {
-            throw { ok: false, experimental: true, error: "couldn't read texture dimensions: " + e };
+            throw { ok: false, experimental: true, error: "texture dimension read failed: " + e };
         }
         let raw;
         try {
             const generic = texture.method("GetRawTextureData", 0).inflate(Color32Class);
             raw = generic.invoke();
         } catch (e) {
-            throw { ok: false, experimental: true, error: "GetRawTextureData<Color32> generic call failed (falls back through IL2CPP's shared-generic path - see subsystem header comment): " + e };
+            throw { ok: false, experimental: true, error: "GetRawTextureData<Color32> generic call failed (shared-generic path): " + e };
         }
         let buffer, length;
         try {
             buffer = raw.field("m_Buffer").value;
             length = raw.field("m_Length").value;
         } catch (e) {
-            throw { ok: false, experimental: true, error: "couldn't read NativeArray<Color32> fields off the returned struct: " + e };
+            throw { ok: false, experimental: true, error: "NativeArray<Color32> field read failed: " + e };
         }
         if (!buffer || buffer.isNull() || length !== texWidth * texHeight) {
-            throw { ok: false, experimental: true, error: `raw texture data looks wrong (length=${length}, expected ${texWidth * texHeight}) - refusing to guess` };
+            throw { ok: false, experimental: true, error: `invalid raw texture data (length=${length}, expected ${texWidth * texHeight}) ; aborted` };
         }
         try {
             let ptr = null;
@@ -15594,7 +18505,7 @@ void probeRestore (GumInvocationContext * ic)
             }
             bytes = new Uint8Array(ptr.readByteArray(length * 4));
         }
-        catch (e) { throw { ok: false, experimental: true, error: "couldn't read raw pixel memory: " + e }; }
+        catch (e) { throw { ok: false, experimental: true, error: "raw pixel memory read failed: " + e }; }
         if (cacheKey && downscaleFactorX === 1 && downscaleFactorY === 1) {
             texCache.set(cacheKey, { texWidth, texHeight, bytes, usedNativeReadback });
         }
@@ -15612,7 +18523,7 @@ void probeRestore (GumInvocationContext * ic)
             rh = Math.round(rect.field("m_Height").value * downscaleFactorY);
             ry = flipSpriteRectY(Math.round(rect.field("m_YMin").value * downscaleFactorY), rh, texHeight);
         }
-        if (rw <= 0 || rh <= 0) throw { ok: false, experimental: true, error: `sprite rect looks invalid (${rw}x${rh})` };
+        if (rw <= 0 || rh <= 0) throw { ok: false, experimental: true, error: `invalid sprite rect (${rw}x${rh})` };
         const r = new Uint8Array(rw * rh), g = new Uint8Array(rw * rh), b = new Uint8Array(rw * rh), a = new Uint8Array(rw * rh);
         for (let y = 0; y < rh; y++) {
             const srcRow = ry + y;
@@ -15641,7 +18552,7 @@ void probeRestore (GumInvocationContext * ic)
         }
         const finalR = rotationCorrected ? r2 : r, finalG = rotationCorrected ? g2 : g, finalB = rotationCorrected ? b2 : b, finalA = rotationCorrected ? a2 : a;
         if (rotationUnhandled !== null) {
-            console.log(`[sprite] WARNING: packed sprite has unrecognized packingRotation=${rotationUnhandled} - exported uncorrected, may look wrong`);
+            console.log(`[sprite] WARNING: packed sprite has unrecognized packingRotation=${rotationUnhandled} ; exported uncorrected`);
         }
         let orientedR = finalR, orientedG = finalG, orientedB = finalB, orientedA = finalA;
         if (usedNativeReadback) {
@@ -15666,7 +18577,7 @@ void probeRestore (GumInvocationContext * ic)
         if (!sprite || sprite.handle.isNull()) return { ok: false, error: "no sprite set on this slot" };
         let texture;
         try { texture = sprite.method("get_texture", 0).invoke(); }
-        catch (e) { return { ok: false, error: "couldn't read sprite.texture: " + e }; }
+        catch (e) { return { ok: false, error: "sprite.texture read failed: " + e }; }
         if (!texture || texture.handle.isNull()) return { ok: false, error: "sprite has no texture" };
         let texWidth, texHeight, rect;
         try {
@@ -15674,7 +18585,7 @@ void probeRestore (GumInvocationContext * ic)
             texHeight = texture.method("get_height", 0).invoke();
             rect = sprite.method("get_rect", 0).invoke();
         } catch (e) {
-            return { ok: false, error: "couldn't read texture/sprite dimensions: " + e };
+            return { ok: false, error: "texture/sprite dimension read failed: " + e };
         }
         let packed = false, packingRotation = 0;
         try { packed = !!sprite.method("get_packed", 0).invoke(); } catch (e) {}
@@ -15799,7 +18710,7 @@ void probeRestore (GumInvocationContext * ic)
             const score = width * height, skew = Math.abs(width - height);
             if (!best || score < best.score || (score === best.score && skew < best.skew)) best = { score, skew, width, height, pos: hiPos };
         }
-        if (!best) throw new Error(`atlas of ${n} sprites doesn't fit in ${ATLAS_MAX_DIM}x${ATLAS_MAX_DIM}`);
+        if (!best) throw new Error(`atlas of ${n} sprites exceeds ${ATLAS_MAX_DIM}x${ATLAS_MAX_DIM}`);
         const cells = sizes.map((s, i) => ({ x: best.pos[i].x + ATLAS_PAD, y: best.pos[i].y + ATLAS_PAD, w: s.w, h: s.h }));
         return { width: best.width, height: best.height, cells };
     }
@@ -16032,7 +18943,7 @@ void probeRestore (GumInvocationContext * ic)
                 slotLabel = nm + (slotName === "iconMask" ? " iconMask" : "");
                 if (pathBased) {
                     const ent = enemyPathEntry(found.match, slotName);
-                    if (!ent) throw new Error(`${nm}: could not load its ${slotName} (path read empty or Resources.Load returned null)`);
+                    if (!ent) throw new Error(`${nm}: ${slotName} load failed (empty path or null resource)`);
                     ent.name = nm; ent.id = nm; out.push(ent);
                 } else {
                     const sp = found.match.field(enemySpriteFieldName(slotName)).value;
@@ -16164,7 +19075,7 @@ void probeRestore (GumInvocationContext * ic)
     const atlasLabelBase = (label) => String(label || "").replace(/\s{2,}.*$/, "").trim();
     const atlasNodeName = (node) => String(node.name || node.key);
     async function atlasBrowseNodes(keys) {
-        if (keys[0] === "Sprites" || (keys[0] === "Assets" && keys[1] === "Sprites")) await assetScanLoadedSprites();
+        if (keys[0] === "Sprites" || ((keys[0] === "Assets" || keys[0] === "Main") && (keys[1] === "Sprites" || keys[1] === "Atlas"))) await assetScanLoadedSprites();
         const result = await rpc.exports.spriteBrowse(keys);
         if (!result || !result.ok) throw new Error((result && result.error) || `can't browse ${keys.join("/") || "(root)"}`);
         return result.nodes;
@@ -16193,7 +19104,7 @@ void probeRestore (GumInvocationContext * ic)
             const slotName = rt.slot === "iconMask" ? "iconMask" : "icon";
             if (resolveEnemySpriteFields().missing) {
                 const entry = enemyPathEntry(found.match, slotName);
-                if (!entry) throw new Error(`${rt.target} ${slotName} couldn't be loaded`);
+                if (!entry) throw new Error(`${rt.target} ${slotName} load failed`);
                 return entry;
             }
             const fieldName = enemySpriteFieldName(slotName);
@@ -16234,7 +19145,7 @@ void probeRestore (GumInvocationContext * ic)
                 return;
             }
             if (keys.length > 24) return;
-            for (const child of await atlasBrowseNodes(keys)) await collect([...keys, child.key], [...names, atlasNodeName(child)], child);
+            for (const child of await atlasBrowseNodes(keys)) if (String(child.key).charAt(0) !== "(") await collect([...keys, child.key], [...names, atlasNodeName(child)], child);
         }
         for (const target of targets) {
             const segments = target.split("/").map((s) => s.trim()).filter((s) => s.length > 0);
@@ -16245,7 +19156,7 @@ void probeRestore (GumInvocationContext * ic)
                 for (const f of frontier) {
                     const nodes = await atlasBrowseNodes(f.keys);
                     const hits = atlasMatchSegment(nodes, segment);
-                    if (hits.length === 0) throw new Error(`"${segment}" not found under ${f.names.join("/") || "(root)"} - there: ${nodes.slice(0, 12).map(atlasNodeName).join(", ")}${nodes.length > 12 ? ", ..." : ""}`);
+                    if (hits.length === 0) throw new Error(`"${segment}" not found under ${f.names.join("/") || "(root)"} ; present: ${nodes.slice(0, 12).map(atlasNodeName).join(", ")}${nodes.length > 12 ? ", ..." : ""}`);
                     for (const n of hits) next.push({ keys: [...f.keys, n.key], names: [...f.names, atlasNodeName(n)], node: n });
                 }
                 frontier = next;
@@ -16604,7 +19515,7 @@ void probeRestore (GumInvocationContext * ic)
         const cells = atlasCellsJson(plan.entries);
         const base = { ok: true, category, slot: plan.slotLabel, width: plan.width, height: plan.height, count: plan.entries.length, geometry: plan.geometry, cells };
         if (layoutOnly) return base;
-        console.log(`[Atlas: Export] ${plan.entries.length} sprites -> ${plan.width}x${plan.height}, reading... (plan built in ${Date.now() - tPlan0} ms)`);
+        console.log(`[Atlas: Export] ${plan.entries.length} sprites -> ${plan.width}x${plan.height}, reading (plan built in ${Date.now() - tPlan0} ms)`);
         const tStart = Date.now();
         const reads = await atlasReadAll(plan.entries, "Atlas: Export");
         const tRead = Date.now() - tStart;
@@ -16691,7 +19602,7 @@ void probeRestore (GumInvocationContext * ic)
     }
     async function importSpriteAtlasImpl(category, slotRaw, base64Png, force, layoutJson, optsJson) {
         let opts = {};
-        try { if (optsJson) opts = JSON.parse(optsJson) || {}; } catch (e) { console.log(`[atlas] import options couldn't be parsed (${e}) - ignoring them`); }
+        try { if (optsJson) opts = JSON.parse(optsJson) || {}; } catch (e) { console.log(`[atlas] import options parse failed (${e}); ignored`); }
         const tStart = Date.now();
         let decoded;
         try { decoded = decodePngBase64(base64Png); }
@@ -16700,10 +19611,10 @@ void probeRestore (GumInvocationContext * ic)
         const table = atlasReadTable(decoded.argb, DW, DH);
         if (table) console.log(`[Atlas: Import] decode strip found: ${table.cells.length} cells of ${table.category} ${table.slot}`);
         if (category === "auto") {
-            if (!table) return { ok: false, error: "no target given and this PNG has no (intact) decode strip under the sheet - name the sprite path(s) it was exported from" };
+            if (!table) return { ok: false, error: "no target given and this PNG has no (intact) decode strip under the sheet ; source sprite path(s) required" };
             category = table.category; slotRaw = table.slot;
         } else if (table && table.category === category && String(table.slot) !== (Array.isArray(slotRaw) ? slotRaw.join(",") : String(slotRaw))) {
-            console.log(`[Atlas: Import] note: this PNG was exported from "${table.slot}" but you gave "${slotRaw}" - cells are matched by key, others are skipped`);
+            console.log(`[Atlas: Import] note: this PNG was exported from "${table.slot}" requested: "${slotRaw}" - cells are matched by key, others are skipped`);
         }
         const plan = await atlasBuildPlan(category, slotRaw);
         let layout = null, layoutFrom = "live sprites";
@@ -16712,7 +19623,7 @@ void probeRestore (GumInvocationContext * ic)
             try {
                 const j = JSON.parse(layoutJson);
                 if (j && Array.isArray(j.cells) && j.width > 0 && j.height > 0) { layout = j; layoutFrom = "atlas.json"; }
-            } catch (e) { console.log(`[atlas] atlas.json next to the PNG couldn't be parsed (${e}) - falling back`); }
+            } catch (e) { console.log(`[atlas] atlas.json parse failed (${e}); fallback`); }
         }
         if (!layout && table) { layout = { width: table.width, height: table.height, cells: table.cells }; layoutFrom = "decode strip in the PNG"; }
         if (!layout) {
@@ -16724,7 +19635,7 @@ void probeRestore (GumInvocationContext * ic)
         }
         const expW = layout ? layout.width : plan.width, expH = layout ? layout.height : plan.height;
         if (DW < expW || DH < expH) {
-            return { ok: false, error: `atlas is ${DW}x${DH} but the layout for ${category} ${plan.slotLabel} needs at least ${expW}x${expH} (${plan.entries.length} sprites). You may ENLARGE the canvas (extra room to the right / below is fine, e.g. for bridge pieces) but not shrink or crop it. Re-export a fresh atlas if the game was updated or the targets changed.` };
+            return { ok: false, error: `atlas is ${DW}x${DH} but the layout for ${category} ${plan.slotLabel} needs at least ${expW}x${expH} (${plan.entries.length} sprites). Canvas may be enlarged (right/below), not cropped. Re-export after game updates or target changes.` };
         }
         const grew = DW > expW || DH > Math.max(expH, table ? table.endY : 0);
         if (!layout && opts.match && String(opts.match).toLowerCase() !== "exact") console.log(`[Atlas: Import] match=${opts.match} needs a layout (decode strip or atlas.json) to pair cells - ignored, using the live layout`);
@@ -16820,7 +19731,7 @@ void probeRestore (GumInvocationContext * ic)
                 const t0 = Date.now();
                 const rs = slice.map(({ e, cellArgb, group, w: tw, h: th }) => {
                     try {
-                        if (!e.setSprite) throw new Error(e.readOnlyReason || "this sprite is read-only (nothing to write a replacement into)");
+                        if (!e.setSprite) throw new Error(e.readOnlyReason || "this sprite is read-only (no replacement target)");
                         const { ppu, pivot } = inheritSpriteTransform(e.sprite);
                         let w = tw, h = th, argb = cellArgb, pv = pivot;
                         if (group) {
@@ -16881,7 +19792,7 @@ void probeRestore (GumInvocationContext * ic)
         if (input === null || input === undefined || input === "") {
             if (!allowCurrent) throw new Error("world is required");
             const cur = enumKeyToInt(Main.class("WorldGenerator").field("currentWorld").value);
-            if (!Number.isFinite(cur) || cur < 0 || cur > 6) throw new Error("no current world (not in a run?) - pass a world explicitly");
+            if (!Number.isFinite(cur) || cur < 0 || cur > 6) throw new Error("no current world (not in run); specify world");
             return cur;
         }
         const s = String(input).trim().toLowerCase();
@@ -17038,13 +19949,13 @@ void probeRestore (GumInvocationContext * ic)
         const kind = CRATE_SCALARS[name];
         if (!kind) return { ok: false, error: `field "${name}" not editable here (allowed: ${Object.keys(CRATE_SCALARS).join(", ")})` };
         const r = crateWriteNum(Main.class("CrateManager").field(name), kind, value);
-        return { ok: true, field: name, before: r.before, after: r.after, note: r.after !== r.before ? "the game may recompute or re-clamp this (e.g. max slots from bought slots) on its next refresh - re-run STATE to see if it stuck" : "value unchanged" };
+        return { ok: true, field: name, before: r.before, after: r.after, note: r.after !== r.before ? "game may recompute or clamp on refresh; verify with STATE" : "value unchanged" };
     }
     function setCrateArrayEntryImpl(name, indexArg, value) {
         const kind = CRATE_PRIM_ARRAYS[name];
         if (!kind) return { ok: false, error: `array "${name}" not editable here (allowed: ${Object.keys(CRATE_PRIM_ARRAYS).join(", ")})` };
         const arr = Main.class("CrateManager").field(name).value;
-        if (!arr || arr.handle.isNull()) return { ok: false, error: name + " is null (save not loaded yet?)" };
+        if (!arr || arr.handle.isNull()) return { ok: false, error: name + " is null (save may not be loaded)" };
         const v = cleanNum(value);
         if (v === null) return { ok: false, error: `"${value}" is not a number` };
         const changed = [];
@@ -17059,7 +19970,7 @@ void probeRestore (GumInvocationContext * ic)
         const arr = Main.class("CrateManager").field("crateOpeningTimes").value;
         if (!arr || arr.handle.isNull()) return { ok: false, error: "crateOpeningTimes is null" };
         const b = cleanNum(baseTime), p = cleanNum(perBoost);
-        if (b === null && p === null) return { ok: false, error: "give baseTime and/or timePerBoostLevel" };
+        if (b === null && p === null) return { ok: false, error: "required: baseTime and/or timePerBoostLevel" };
         const changed = [];
         for (const i of crateIndices(arr, indexArg)) {
             const el = arr.get(i);
@@ -17081,7 +19992,7 @@ void probeRestore (GumInvocationContext * ic)
     }
     function clearCrateCooldownsImpl() {
         const CM = Main.class("CrateManager");
-        const rep = { ok: true, worldLastHarvestedTimes: null, note: "worldLastHarvestedTimes[] set to 0 = 'never harvested'; unit-agnostic. Per-world cooldown LENGTHS (worldHarvestCooldowns / crateHarvestCooldowns) are untouched - use the array/cooldown editors for those." };
+        const rep = { ok: true, worldLastHarvestedTimes: null, note: "worldLastHarvestedTimes[] set to 0 = never harvested. Cooldown lengths (worldHarvestCooldowns / crateHarvestCooldowns) unchanged; use array/cooldown editors." };
         const arr = CM.field("worldLastHarvestedTimes").value;
         if (!arr || arr.handle.isNull()) return { ok: false, error: "worldLastHarvestedTimes is null" };
         rep.worldLastHarvestedTimes = [];
@@ -17095,14 +20006,14 @@ void probeRestore (GumInvocationContext * ic)
     function finishOpeningCratesImpl(indexArg) {
         const F = crateFieldNames();
         const arr = Main.class("CrateManager").field("openingCrates").value;
-        if (!arr || arr.handle.isNull()) return { ok: false, error: "openingCrates is null (save not loaded yet?)" };
+        if (!arr || arr.handle.isNull()) return { ok: false, error: "openingCrates is null (save may not be loaded)" };
         const changed = [];
         for (const i of crateIndices(arr, indexArg)) {
             const eb = arr.get(i);
             if (!eb || eb.handle.isNull()) continue;
             changed.push(Object.assign({ i }, crateWriteNum(eb.field(F.ebLong), "long", 0)));
         }
-        return { ok: true, changed, note: "eb timer field set to 0 (reads as elapsed whether it is a start time, finish time or remaining duration - UNVERIFIED which). The UI only refreshes its slot visuals on its own tick; reopen the crate menu if a slot still shows a countdown." };
+        return { ok: true, changed, note: "eb timer field set to 0 (reads as elapsed; time semantics unverified). Slot visuals refresh on UI tick or crate menu reopen." };
     }
     function grantCrateImpl(cfg) {
         cfg = cfg || {};
@@ -17148,7 +20059,7 @@ void probeRestore (GumInvocationContext * ic)
             return await runOnMainThread(() => {
                 const PM = Main.class("PickupManager");
                 const inst = PM.field("instance").value;
-                if (!inst || inst.handle.isNull()) throw new Error("PickupManager.instance is null - enter a run first");
+                if (!inst || inst.handle.isNull()) throw new Error("PickupManager.instance is null (active run required)");
                 ensureSpriteClasses();
                 let px = 0, py = 0, source = null;
                 try {
@@ -17161,7 +20072,7 @@ void probeRestore (GumInvocationContext * ic)
                 if (source === null && lastSpawnPosition) {
                     try { px = lastSpawnPosition.field("x").value; py = lastSpawnPosition.field("y").value; source = "lastEnemySpawn"; } catch (e) {}
                 }
-                if (source === null) throw new Error("no player / spawn position available yet - move around in a run first");
+                if (source === null) throw new Error("spawn position unavailable (move in an active run)");
                 const worldV = makeValueStruct(Main.class("uw"), { value__: world });
                 const dfu = PM.method("dgk", 4);
                 let made = 0;
@@ -17254,7 +20165,7 @@ void probeRestore (GumInvocationContext * ic)
                     CRATE_SNIFF.failed.push(`${t.cls}.${m.name}: ${err}`);
                 }
             }
-            if (CRATE_SNIFF.hooked.length === 0) throw new Error("no crate method could be hooked - names likely reshuffled, re-check dump.cs");
+            if (CRATE_SNIFF.hooked.length === 0) throw new Error("no crate method could be hooked - names possibly reshuffled, verify dump.cs");
             CRATE_SNIFF.installed = true;
             CRATE_SNIFF.error = null;
             console.log(`[+] Crate sniffer ready (${CRATE_SNIFF.hooked.length} hooks, off until enabled).`);
@@ -17276,7 +20187,7 @@ void probeRestore (GumInvocationContext * ic)
     }
     function crateWorldObjects() {
         const arr = Main.class("RoomManager").field("allWorldObjects").value;
-        if (!arr || arr.handle.isNull()) throw new Error("RoomManager.allWorldObjects is null - enter the menu/a run first");
+        if (!arr || arr.handle.isNull()) throw new Error("RoomManager.allWorldObjects is null (menu/run load required)");
         return arr;
     }
     function crateWorldObject(worldIdx) {
@@ -17322,7 +20233,7 @@ void probeRestore (GumInvocationContext * ic)
         const tier = cleanNum(cfg.tier);
         if (tier === null || Math.trunc(tier) !== tier || tier < 0) return { ok: false, error: "tier must be a non-negative integer (index into crateLootTables)" };
         const weight = cleanNum(cfg.weight), idx = cleanNum(cfg.idx), x = cleanNum(cfg.x), y = cleanNum(cfg.y), jpw = cleanNum(cfg.jpw);
-        if (weight === null && x === null && y === null && jpw === null) return { ok: false, error: "give the big number (jpy), and/or lowest rarity (jpw), and/or slot + min/max (jpx)" };
+        if (weight === null && x === null && y === null && jpw === null) return { ok: false, error: "required: jpy and/or jpw and/or slot + min/max (jpx)" };
         const t = crateWorldObject(w).field("crateLootTables").value;
         if (!t || t.handle.isNull()) return { ok: false, error: "crateLootTables is null for this world" };
         if (tier >= t.length) return { ok: false, error: `tier ${tier} out of range (${t.length} tables) - use CLONE TIER to add one` };
@@ -17339,7 +20250,7 @@ void probeRestore (GumInvocationContext * ic)
             if (x !== null) el.field("x").value = x;
             if (y !== null) el.field("y").value = y;
         }
-        return { ok: true, world: crateWorldName(w), before, after: crateDescribeDy(dy, tier), note: "field meanings unverified - take a crate from this world/tier afterwards and compare what drops" };
+        return { ok: true, world: crateWorldName(w), before, after: crateDescribeDy(dy, tier), note: "field meanings unverified; verify by crate drops" };
     }
     function cloneCrateLootTierImpl(cfg) {
         cfg = cfg || {};
@@ -17353,7 +20264,7 @@ void probeRestore (GumInvocationContext * ic)
         const src = tables.get(from);
         if (!src || src.handle.isNull()) return { ok: false, error: "source table is null" };
         if (to < tables.length && !cfg.force) {
-            return { ok: false, error: `slot ${to} already exists (${tables.length} rows) - cloning would OVERWRITE a real row. Pass force (CLI: 7th arg "force") if that is intended; to add boost 7 clone into the NEXT free index (${tables.length}).` };
+            return { ok: false, error: `slot ${to} already exists (${tables.length} rows) - clone overwrites it. Override: force (CLI arg 7). Free index for boost 7: (${tables.length}).` };
         }
         ensureSpriteClasses();
         const copy = src.method("MemberwiseClone", 0).invoke();
@@ -17381,7 +20292,7 @@ void probeRestore (GumInvocationContext * ic)
             action = `grew crateLootTables from ${tables.length} to ${rows.length}`;
         }
         const now = wo.field("crateLootTables").value;
-        return { ok: true, world: crateWorldName(w), action, from, to, length: now.length, cloned: crateDescribeDy(now.get(to), to), note: "EXPERIMENTAL: jpw/jpy/jpx are copied from the source row (jpw kept, jpy optionally overridden). Aimed at giving boost 7 a table so CrateManager.can(7) has data instead of an out-of-range read - test with the redirect OFF only after a redirect-ON run is confirmed stable." };
+        return { ok: true, world: crateWorldName(w), action, from, to, length: now.length, cloned: crateDescribeDy(now.get(to), to), note: "Experimental: jpw/jpy/jpx copied from source row (jpy optionally overridden). Provides boost 7 data for CrateManager.can(7). Test with redirect OFF only after a stable redirect-ON run." };
     }
     function setCrateLootPoolImpl(cfg) {
         cfg = cfg || {};
@@ -17409,7 +20320,7 @@ void probeRestore (GumInvocationContext * ic)
             if (next.length === before) return { ok: false, error: `${target} is not in this world's crate loot pool` };
         }
         wo.field("crateLootPool").value = pinObj(Il2Cpp.array(pool.object.class.elementClass, next));
-        return { ok: true, world: crateWorldName(w), op, item: target, before, after: next.length, note: "the pool may be copied/cached by the game at load; if crates still don't reflect it, re-enter the world" };
+        return { ok: true, world: crateWorldName(w), op, item: target, before, after: next.length, note: "the pool may be copied/cached by the game at load; re-enter world if unchanged" };
     }
     function editStoredCrateImpl(cfg) {
         cfg = cfg || {};
@@ -17418,12 +20329,12 @@ void probeRestore (GumInvocationContext * ic)
         const F = crateFieldNames();
         const CM = Main.class("CrateManager");
         const arr = CM.field(kind === "stored" ? "storedCrates" : "openingCrates").value;
-        if (!arr || arr.handle.isNull()) return { ok: false, error: kind + "Crates is null (save not loaded yet?)" };
+        if (!arr || arr.handle.isNull()) return { ok: false, error: kind + "Crates is null (save may not be loaded)" };
         const idx = cleanNum(cfg.index);
         if (idx === null || Math.trunc(idx) !== idx || idx < 0 || idx >= arr.length) return { ok: false, error: `index must be 0-${arr.length - 1}` };
         const hasBoost = cfg.boost !== undefined && cfg.boost !== null && cfg.boost !== "";
         const hasWorld = cfg.world !== undefined && cfg.world !== null && cfg.world !== "";
-        if (!hasBoost && !hasWorld) return { ok: false, error: "give boost and/or world" };
+        if (!hasBoost && !hasWorld) return { ok: false, error: "required: boost and/or world" };
         const boost = hasBoost ? crateBoostFromInput(cfg.boost) : null;
         const world = hasWorld ? crateWorldFromInput(cfg.world, false) : null;
         if (boost !== null) { const b = crateGildedBlocked(boost, world); if (b) return { ok: false, error: b }; }
@@ -17434,7 +20345,7 @@ void probeRestore (GumInvocationContext * ic)
         const before = crateDescribeEa(ea, F);
         if (boost !== null) ea.field(F.eaBoost).value = boost;
         if (world !== null) ea.field(F.eaWorld).value = makeValueStruct(Main.class("uw"), { value__: world });
-        return { ok: true, kind, index: idx, before, after: crateDescribeEa(ea, F), note: "only the crate's label changed - its already-rolled reward list (fs[]) is untouched; whether contents are rolled at store time or open time is unverified. Reopen the crate menu to refresh the slot visuals." };
+        return { ok: true, kind, index: idx, before, after: crateDescribeEa(ea, F), note: "crate label changed; reward list (fs[]) unchanged. Roll time (store/open) unverified. Reopen crate menu to refresh." };
     }
     function callCrateStaticImpl(name, args, force) {
         name = cleanStr(name);
@@ -17449,7 +20360,7 @@ void probeRestore (GumInvocationContext * ic)
         }
         const m = cands[0];
         const sig = `${m.name}(${m.parameters.map((p) => p.type.name).join(",")}) -> ${m.returnType.name}`;
-        if (m.returnType.name === "System.Void" && !force) return { ok: false, sig, error: "returns void (likely state-changing) - add the word force to call it anyway" };
+        if (m.returnType.name === "System.Void" && !force) return { ok: false, sig, error: "returns void (probably state-changing); force required" };
         const conv = [];
         for (let i = 0; i < args.length; i++) {
             const t = m.parameters[i].type, tn = t.name, a = args[i];
@@ -17469,7 +20380,7 @@ void probeRestore (GumInvocationContext * ic)
                 if (val === null) return { ok: false, sig, error: `arg ${i} must be a number for enum ${tn}` };
                 conv.push(makeValueStruct(t.class, { value__: Math.trunc(val) }));
             } else {
-                return { ok: false, sig, error: `arg ${i} type ${tn} not supported by this caller` };
+                return { ok: false, sig, error: `arg ${i} type ${tn} unsupported` };
             }
         }
         try {
@@ -17480,7 +20391,7 @@ void probeRestore (GumInvocationContext * ic)
             else { try { out = m.returnType.class && m.returnType.class.isEnum ? enumKeyToInt(r) : crateNum(r); } catch (e) { out = "obj"; } if (out === null || Number.isNaN(out)) out = "obj"; }
             return { ok: true, sig, args, returned: out };
         } catch (err) {
-            return { ok: false, sig, args, aborted: /abort/i.test(String(err)), error: String(err), note: "if this is 'abort was called', THIS helper is (part of) what can(7) chokes on. Restart before the next test." };
+            return { ok: false, sig, args, aborted: /abort/i.test(String(err)), error: String(err), note: "on abort was called: this helper is involved in the can(7) failure. Restart before next test." };
         }
     }
     const CRATE_STRUCT_TABLES = {
@@ -17519,7 +20430,7 @@ void probeRestore (GumInvocationContext * ic)
         CM.field(name).value = pinObj(Il2Cpp.array(structClass, structs));
         const now = CM.field(name).value;
         const out = Array.from({ length: now.length }, (_, i) => { const el = now.get(i), r = { i }; for (const f of spec.fields) r[f] = crateNum(el.field(f).value); return r; });
-        return { ok: true, table: name, oldLength: arr.length, length: now.length, rows: out, note: "new rows copy the last row unless overridden; re-run STATE to confirm and then retry a native boost-7 grant (allow7 on, redirect off)" };
+        return { ok: true, table: name, oldLength: arr.length, length: now.length, rows: out, note: "new rows copy last row unless overridden. Verify with STATE; test: boost-7 grant (allow7 on, redirect off)." };
     }
     function crateFusePowerOf(inst) {
         try {
@@ -17629,7 +20540,7 @@ void probeRestore (GumInvocationContext * ic)
             if (firstErr) row.stoppedEarly = firstErr;
             rows.push(row);
         }
-        return { ok: true, world: crateWorldName(w), flags: { c, d }, rows, note: "roll only calls can() and reads the result; nothing is stored. durationMs = ea's own duration field." };
+        return { ok: true, world: crateWorldName(w), flags: { c, d }, rows, note: "roll only calls can() and reads the result; nothing is stored. durationMs = ea duration field." };
     }
     function cratePowerTableImpl(itemName) {
         const found = findItemObject(Main, Main.class("InventoryManager").field("itemTypes"), cleanStr(itemName));
@@ -17644,7 +20555,7 @@ void probeRestore (GumInvocationContext * ic)
             } catch (e) { rows.push({ rarity: r, error: String(e) }); }
         }
         const ratios = rows.slice(1).map((x, i) => (rows[i].power && x.power ? Math.round((x.power / rows[i].power) * 1000) / 1000 : null));
-        return { ok: true, item: crateStrOf(found.match.field("itemName").value), rows, ratios, note: "power = FuseManager.ccp(ItemInstance); rarity 7 is Gilded. null = the game couldn't compute it (or ccp was reshuffled)." };
+        return { ok: true, item: crateStrOf(found.match.field("itemName").value), rows, ratios, note: "power = FuseManager.ccp(ItemInstance); rarity 7 is Gilded. null = computation failed or ccp reshuffled." };
     }
     function suggestGildedImpl(apply) {
         const CM = Main.class("CrateManager");
@@ -17678,9 +20589,9 @@ void probeRestore (GumInvocationContext * ic)
             } catch (e) { plan.push({ world: crateWorldName(w), error: String(e) }); }
         }
         const durOf = (i) => base[i] - i * per[i];
-        const out = { ok: true, applied: !!apply, durationFormula: "opening duration = baseTime[b] - b * timePerBoostLevel[b] (matched crate roll for boosts 0-6 exactly; boost 7 matched too)", predictedDurationsH: base.map((_, i) => Math.round(durOf(i) / 36000) / 100).concat([Math.round((base7 - 7 * per7) / 36000) / 100]), openingTimes: { existingBaseH: base.map((x) => x / 3600000), newBaseMs: base7, newBaseH: base7 / 3600000, perBoostMs: per7 }, harvestCooldown: { existingH: hv.map((x) => x / 3600000), newMs: hv7, newH: hv7 / 3600000 }, lootJpy: { scrapyardTiers0to6: j, modelA_decayingSecondDiff: Math.round(modelA), modelC_growingRatio: Math.round(modelC), chosen: jpy7, perWorld: plan }, note: "jpy did NOT change crate contents in your test (a 183M-jpy Gilded crate held about the same fusing power as a tier-6 one), so treat jpy as cosmetic until we find where the game uses it. Contents come from jpw (lowest item rarity) + jpx (min/max item COUNT per rarity starting at jpw). jpx untouched here." };
+        const out = { ok: true, applied: !!apply, durationFormula: "opening duration = baseTime[b] - b * timePerBoostLevel[b] (verified against crate roll, boosts 0-7)", predictedDurationsH: base.map((_, i) => Math.round(durOf(i) / 36000) / 100).concat([Math.round((base7 - 7 * per7) / 36000) / 100]), openingTimes: { existingBaseH: base.map((x) => x / 3600000), newBaseMs: base7, newBaseH: base7 / 3600000, perBoostMs: per7 }, harvestCooldown: { existingH: hv.map((x) => x / 3600000), newMs: hv7, newH: hv7 / 3600000 }, lootJpy: { scrapyardTiers0to6: j, modelA_decayingSecondDiff: Math.round(modelA), modelC_growingRatio: Math.round(modelC), chosen: jpy7, perWorld: plan }, note: "jpy: no observed effect on contents (183M-jpy Gilded crate comparable to tier 6); usage unidentified. Contents determined by jpw (lowest item rarity) + jpx (min/max item COUNT per rarity starting at jpw). jpx untouched here." };
         if (apply) {
-            if (ot.length < 8 || hc.length < 8) return Object.assign(out, { ok: false, applied: false, error: "run crate grow all 8 first" });
+            if (ot.length < 8 || hc.length < 8) return Object.assign(out, { ok: false, applied: false, error: "prerequisite: crate grow all 8" });
             out.results = {
                 opening: setCrateOpeningTimeImpl(7, base7, per7),
                 harvest: setCrateHarvestCooldownImpl(7, hv7),
@@ -17695,7 +20606,7 @@ void probeRestore (GumInvocationContext * ic)
             const parts = String(raw).trim().split(/[\s,;]+/).filter((t) => t.length);
             const nums = parts.map((t) => Number(t));
             if (nums.length < 1 || nums.length > 2 || nums.some((n) => !Number.isFinite(n))) {
-                return { x: 0, y: 0, error: `bad offset "${raw}" - use "x,y" (e.g. 4,0 = four units to the right) or just "x"` };
+                return { x: 0, y: 0, error: `bad offset "${raw}" - use "x,y" (e.g. 4,0 = x=4) or "x"` };
             }
             x = nums[0]; y = nums.length > 1 ? nums[1] : 0;
         }
@@ -17724,7 +20635,7 @@ void probeRestore (GumInvocationContext * ic)
             if (spawnBase) { ensureSpriteClasses(); spawnPos = makeVector2(spawnBase.x + off.x, spawnBase.y + off.y); }
             if (!spawnPos && lastSpawnPosition && off.x === 0 && off.y === 0) spawnPos = lastSpawnPosition;
             if (!spawnPos) {
-                return { ok: false, error: "no spawn position yet; enter a run (or a map once) so there is a position to spawn at" };
+                return { ok: false, error: "spawn position unavailable (run or map load required)" };
             }
             const found = resolveEnemyInputFlexible(enemyName);
             if (!found.match) {
@@ -17733,11 +20644,11 @@ void probeRestore (GumInvocationContext * ic)
             let resolvedName = enemyName;
             try { resolvedName = cleanString(found.match.field("enemyName").value.toString()); } catch (e) {}
             if (HEAVY_ENEMY_NAMES.has(resolvedName)) {
-                console.log(`[sandbox] "${resolvedName}" used to hard-crash on manual spawn (older build) - attempting anyway`);
+                console.log(`[sandbox] "${resolvedName}" crashed on manual spawn in an older build; attempting`);
             }
             const rr = resolveSpawnRarityArg(found.match, cleanNum(cfg.rarity));
             const rarity = rr.arg;
-            if (rr.mode === "fallback-no-world-sample") console.log("[sandbox] no natural spawn seen yet this run, so the world's base rarity is unknown - blank rarity falls back to the enemy's own base (spawn or wait for one natural enemy for exact behavior)");
+            if (rr.mode === "fallback-no-world-sample") console.log("[sandbox] world base rarity unknown (no natural spawn this run); enemy base used for blank rarity");
             const manualConfig = {
                 enemyName: null,
                 targetRarity: null,
@@ -17830,7 +20741,7 @@ void probeRestore (GumInvocationContext * ic)
         let cur = null;
         for (let i = 0; i < segs.length; i++) {
             const hit = (i === 0 ? sceneRootsList() : sceneKids(cur)).find((x) => x.seg === segs[i]);
-            if (!hit) throw new Error('"' + segs.slice(0, i + 1).join("/") + '" not found - gone, renamed, inactive or reparented (Scene paths follow object names)');
+            if (!hit) throw new Error('"' + segs.slice(0, i + 1).join("/") + '" not found (removed, renamed, inactive or reparented)');
             cur = hit.t;
         }
         if (!cur) throw new Error("Scene path is empty");
@@ -17959,13 +20870,13 @@ void probeRestore (GumInvocationContext * ic)
         const label = "Fonts/" + segs.join("/");
         if (segs[0] === "Fields" && segs.length === 3) {
             const inst = fontOwner(segs[1]);
-            if (!inst) throw new Error(segs[1] + " isn't loaded right now (open its menu/scene first)");
+            if (!inst) throw new Error(segs[1] + " not loaded (menu/scene load required)");
             const cur = inst.field(segs[2]).value;
             return { label, asset: assetHas(cur) ? cur : null, write: (na) => { inst.field(segs[2]).value = na; } };
         }
         if (segs[0] === "Loaded" && segs.length === 2) {
             const f = fontLoaded().find((x) => x.seg === segs[1]);
-            if (!f) throw new Error('font "' + segs[1] + '" is not loaded (browse Fonts/Loaded again)');
+            if (!f) throw new Error('font "' + segs[1] + '" is not loaded (refresh Fonts/Loaded)');
             return { label, asset: f.asset, write: null };
         }
         if (segs[0] === "All" && segs.length === 1) return { label, asset: null, all: true, write: null };
@@ -17978,7 +20889,7 @@ void probeRestore (GumInvocationContext * ic)
             get: () => {
                 if (!src.asset) throw new Error(src.label + " has no single font to preview");
                 const tex = src.asset.method("get_atlasTexture", 0).invoke();
-                if (!assetHas(tex)) throw new Error(src.label + " has no atlas texture yet (dynamic atlases fill as characters are drawn)");
+                if (!assetHas(tex)) throw new Error(src.label + " has no atlas texture (dynamic atlas not populated)");
                 return tapSpriteFromTexture(tex);
             },
             set: () => { throw new Error("fonts are replaced from the FONT section (TTF/OTF), not the sprite importer"); }
@@ -17996,7 +20907,7 @@ void probeRestore (GumInvocationContext * ic)
                 fos.close();
             } catch (e) { thrown = e; }
         });
-        if (thrown) throw new Error("couldn't stage the font file: " + thrown);
+        if (thrown) throw new Error("font file staging failed: " + thrown);
         return path;
     }
     function fontCreate(file, size, pad, atlas, name) {
@@ -18012,7 +20923,7 @@ void probeRestore (GumInvocationContext * ic)
                 fa = F.method("CreateFontAsset", 1).invoke(f);
             } catch (e) { errs.push("from Font: " + String(e.message || e)); }
         }
-        if (!assetHas(fa)) throw new Error("couldn't build a font asset (" + (errs.join(" | ") || "null result") + ")");
+        if (!assetHas(fa)) throw new Error("font asset build failed (" + (errs.join(" | ") || "null result") + ")");
         try { fa.method("set_name", 1).invoke(Il2Cpp.string(name)); } catch (e) {}
         return fa;
     }
@@ -18099,7 +21010,7 @@ void probeRestore (GumInvocationContext * ic)
         if (rest.length === 1) return ok(mine.map((e) => e.isArray ? { key: e.fieldName, label: e.fieldName + "  [" + e.type + " list]", leaf: false } : leaf([e.className, e.fieldName], e.fieldName + "  [" + e.type + "]")));
         const e = mine.find((x) => x.fieldName === rest[1]);
         const inst = e && fontOwner(rest[0]);
-        if (!e || !e.isArray || !inst) return { ok: false, error: rest[0] + " isn't loaded right now (open its menu/scene first)" };
+        if (!e || !e.isArray || !inst) return { ok: false, error: rest[0] + " not loaded (menu/scene load required)" };
         const arr = assetArray(inst, rest[1]);
         if (!arr) return { ok: false, error: rest[0] + "." + rest[1] + " is empty" };
         const nodes = [];
@@ -18114,13 +21025,13 @@ void probeRestore (GumInvocationContext * ic)
             label, readOnly: true,
             get: () => {
                 const inst = fontOwner(segs[0]);
-                if (!inst) throw new Error(segs[0] + " isn't loaded right now (open its menu/scene first)");
+                if (!inst) throw new Error(segs[0] + " not loaded (menu/scene load required)");
                 let obj = inst.field(segs[1]).value;
                 if (e.isArray) obj = assetHas(obj) ? obj.get(+segs[2]) : null;
                 if (!assetHas(obj)) throw new Error(label + " is empty");
                 const tex = texOf(obj, e.type);
                 if (!assetHas(tex)) throw new Error(label + " has no texture");
-                if (e.type === "RenderTexture") throw new Error(label + " is a RenderTexture (no sprite wrapper for those yet)");
+                if (e.type === "RenderTexture") throw new Error(label + " is a RenderTexture (sprite wrapper unsupported)");
                 return tapSpriteFromTexture(tex);
             },
             set: () => { throw new Error(label + " is preview / export only"); }
@@ -18531,6 +21442,516 @@ void probeRestore (GumInvocationContext * ic)
         console.log("[tap] (" + Math.round(x) + "," + Math.round(y) + ") -> unity (" + Math.round(sx) + "," + Math.round(sy) + "): " + wire.length + " hit(s)" + (notes.length ? " | " + notes.join("; ") : ""));
         return { ok: true, screen: { w: Sw, h: Sh, sx: Math.round(sx), sy: Math.round(sy) }, hits: wire, notes };
     }
+    const GX_ROOTS = ["Main", "Scene", "Resources", "Objects", "Classes"];
+    const GX = { scans: {}, stale: [], ui: [], bg: [], last: 0, budget: 4, memo: new Map(), index: new Map(), indexing: false, indexAt: 0, seen: 0 };
+    const gxEnc = (x) => assetSegEncode(x).replace(/^\s+|\s+$/g, (m) => m.replace(/ /g, "%20"));
+    const gxDec = (x) => assetSegDecode(String(x).replace(/%20/g, " "));
+    const gxOwns = (path) => path.length === 0 || GX_ROOTS.indexOf(path[0]) >= 0;
+    function gxPump() {
+        if (!GX.ui.length && !GX.bg.length) return;
+        const now = Date.now();
+        if (now - GX.last < 12) return;
+        GX.last = now;
+        const end = now + GX.budget;
+        do {
+            const q = GX.ui.length ? GX.ui : GX.bg;
+            if (!q.length) break;
+            const job = q[0];
+            let step;
+            try { step = job.gen.next(); }
+            catch (e) { q.shift(); job.done({ ok: false, error: String((e && e.message) || e) }); continue; }
+            if (step.done) { q.shift(); job.done(step.value); }
+        } while (Date.now() < end);
+    }
+    function gxRun(gen, done, background) {
+        ensureMainThreadHook();
+        if (background) GX.bg.push({ gen, done }); else GX.ui.unshift({ gen, done });
+    }
+    const gxClassName = (n) => findClassAnyAssembly(n);
+    function gxIs(klass, name) {
+        for (let k = klass; k; k = k.parent) if (k.name === name) return true;
+        return false;
+    }
+    function gxAlive(o) {
+        if (!assetHas(o)) return false;
+        try { const f = o.tryField("m_CachedPtr"); return !f || !f.value.isNull(); } catch (e) { return true; }
+    }
+    function gxUnityName(o) {
+        try { return gxIs(o.class, "Object") && o.class.tryField("m_CachedPtr") !== null ? (tryGetObjectName(o) || "") : ""; } catch (e) { return ""; }
+    }
+    const gxQuote = (s) => '"' + (s.length > 60 ? s.slice(0, 60) + "..." : s).replace(/\s+/g, " ") + '"';
+    function gxWrap(v, ref) {
+        const n = { t: "value", v, ref: ref || null, text: "null" };
+        if (v === null || v === undefined) return n;
+        if (typeof v !== "object") { n.text = String(v); return n; }
+        if (v instanceof Int64 || v instanceof UInt64 || v instanceof NativePointer) { n.text = v.toString(); return n; }
+        if (v instanceof Il2Cpp.String) { if (!v.isNull()) { n.t = "text"; n.full = String(v.content); n.text = gxQuote(n.full); } return n; }
+        if (v instanceof Il2Cpp.Array) { if (!v.isNull()) n.t = "arr"; return n; }
+        if (v instanceof Il2Cpp.ValueType) {
+            if (v.type.class.isEnum) n.text = String(v);
+            else n.t = "obj";
+            return n;
+        }
+        if (v.handle.isNull()) return n;
+        const k = v.class;
+        if (k.name === "String") { n.t = "text"; n.full = new Il2Cpp.String(v.handle).content; n.text = gxQuote(n.full); return n; }
+        if (!gxAlive(v)) { n.text = "destroyed"; return n; }
+        if (gxIs(k, "GameObject")) n.t = "go";
+        else if (gxIs(k, "Sprite")) n.t = "sprite";
+        else if (gxIs(k, "Texture")) n.t = "texture";
+        else if (gxIs(k, "AudioClip")) n.t = "audio";
+        else if (k.name === "TMP_FontAsset") n.t = "font";
+        else if (k.name === "TextAsset") n.t = "textasset";
+        else if (k.name === "List`1") n.t = "list";
+        else if (k.name === "Dictionary`2") n.t = "dict";
+        else n.t = "obj";
+        return n;
+    }
+    const GX_GETTERS = [
+        ["SpriteRenderer", "sprite"], ["SpriteMask", "sprite"], ["Image", "sprite"], ["Image", "overrideSprite"], ["RawImage", "texture"],
+        ["Sprite", "texture"], ["Renderer", "sharedMaterial"], ["MeshFilter", "sharedMesh"], ["Material", "mainTexture"], ["Material", "shader"],
+        ["TMP_Text", "text"], ["TMP_Text", "font"], ["TMP_FontAsset", "atlasTexture"], ["AudioSource", "clip"], ["TextAsset", "text"], ["Mesh", "vertexCount"],
+        ["Transform", "localPosition"], ["Transform", "localScale"], ["Behaviour", "enabled"], ["SpriteRenderer", "color"], ["Graphic", "color"],
+        ["Texture", "width"], ["Texture", "height"], ["AudioClip", "length"], ["AudioClip", "frequency"], ["AudioClip", "channels"]
+    ];
+    function gxFieldRows(v) {
+        const rows = [], used = new Set();
+        const klass = v instanceof Il2Cpp.ValueType ? v.type.class : v.class;
+        for (let k = klass; k; k = k.parent) {
+            if (k.name === "Object" || k.name === "ValueType") break;
+            let fields = []; try { fields = k.fields; } catch (e) {}
+            for (const f of fields) {
+                if (f.isStatic || f.isLiteral || used.has(f.name)) continue;
+                used.add(f.name);
+                const name = f.name;
+                rows.push({ name, make: () => gxWrap(v.field(name).value, { get: () => v.field(name).value, set: (x) => { v.field(name).value = x; } }) });
+            }
+        }
+        if (v instanceof Il2Cpp.Object) {
+            for (const [owner, prop] of GX_GETTERS) {
+                if (used.has(prop) || !gxIs(klass, owner)) continue;
+                let get; try { get = v.tryMethod("get_" + prop, 0); } catch (e) {}
+                if (!get) continue;
+                used.add(prop);
+                rows.push({ name: prop, make: () => {
+                    const set = v.tryMethod("set_" + prop, 1);
+                    return gxWrap(get.invoke(), { get: () => get.invoke(), set: set ? (x) => { set.invoke(x); } : null });
+                } });
+            }
+        }
+        return rows;
+    }
+    function gxElementRow(i, arr) {
+        return { name: String(i), element: true, make: () => gxWrap(arr.get(i), { get: () => arr.get(i), set: (x) => { arr.set(i, x); } }) };
+    }
+    const gxTry = (o, a, b) => (o.tryField(a) || o.field(b)).value;
+    function gxDictRows(d) {
+        const entries = gxTry(d, "_entries", "entries"), count = gxTry(d, "_count", "count"), rows = [], seen = new Map();
+        for (let i = 0; i < count; i++) {
+            const e = entries.get(i), hash = e.field("hashCode").value, next = e.field("next").value;
+            if (next < -1 || (typeof hash === "number" && hash < 0 && next >= -1 && gxTry(d, "_freeCount", "freeCount") > 0)) continue;
+            const keyNode = gxWrap(e.field("key").value);
+            let name = keyNode.t === "value" ? keyNode.text.replace(/^"|"$/g, "") : (gxUnityName(keyNode.v) || String(i));
+            const c = (seen.get(name) || 0) + 1; seen.set(name, c); if (c > 1) name += "#" + c;
+            rows.push({ name, make: () => gxWrap(e.field("value").value, { get: () => e.field("value").value, set: (x) => { e.field("value").value = x; } }) });
+        }
+        return rows;
+    }
+    function gxNamedRows(items, nameOf) {
+        const seen = new Map();
+        return items.map((it) => {
+            let name = nameOf(it) || "unnamed";
+            const c = (seen.get(name) || 0) + 1; seen.set(name, c); if (c > 1) name += "#" + c;
+            return { name, item: it };
+        });
+    }
+    function gxGameObjectRows(go) {
+        const rows = [];
+        {
+            const found = go.method("GetComponentsInternal", 6).invoke(gxClassName("UnityEngine.Component").type.object, true, false, true, false, NULL);
+            const comps = new Il2Cpp.Array(found.handle), list = [];
+            for (let i = 0; i < comps.length; i++) { const c = comps.get(i); if (gxAlive(c)) list.push(c); }
+            for (const r of gxNamedRows(list, (c) => c.class.name)) rows.push({ name: r.name, make: () => gxWrap(r.item) });
+        }
+        const tr = go.method("get_transform", 0).invoke(), kids = [];
+        const count = tr.method("get_childCount", 0).invoke(), getChild = tr.method("GetChild", 1);
+        for (let i = 0; i < count; i++) kids.push(getChild.invoke(i).method("get_gameObject", 0).invoke());
+        const taken = new Set(rows.map((r) => r.name));
+        for (const r of gxNamedRows(kids, (g) => tryGetObjectName(g))) rows.push({ name: taken.has(r.name) ? r.name + "#child" : r.name, make: () => gxWrap(r.item) });
+        return rows;
+    }
+    function* gxShared(name, make) {
+        const scan = GX.scans[name] || (GX.scans[name] = { gen: make(), done: false });
+        while (!scan.done) {
+            let step;
+            try { step = scan.gen.next(); }
+            catch (e) { delete GX.scans[name]; scan.done = true; scan.error = e; break; }
+            if (step.done) { scan.done = true; scan.value = step.value; delete GX.scans[name]; }
+            else yield;
+        }
+        if (scan.error) throw scan.error;
+        return scan.value;
+    }
+    function* gxMemo(name, maxAge, make) {
+        const hit = GX.memo.get(name);
+        if (!hit) return yield* gxShared(name, make);
+        if (Date.now() - hit.at > maxAge && !GX.scans[name]) {
+            GX.bg.unshift({ gen: gxShared(name, make), done: (r) => { if (r && r.ok === false) console.log("[browser] " + name + " rescan failed: " + r.error); } });
+        }
+        return hit.value;
+    }
+    function gxRetire(release) {
+        GX.stale.push(release);
+        if (!GX.indexing) while (GX.stale.length > 1) GX.stale.shift()();
+    }
+    function* gxScanScene() {
+        const obj = gxClassName("UnityEngine.Object"), tc = gxClassName("UnityEngine.Transform");
+        const all = obj.method("FindObjectsByType", 3).invoke(tc.type.object, 1, 0);
+        const release = holdObj(all), roots = [], pins = [];
+        try {
+            for (let i = 0; i < all.length; i++) {
+                const t = all.get(i);
+                if (gxAlive(t) && !assetHas(t.method("get_parent", 0).invoke())) {
+                    const go = t.method("get_gameObject", 0).invoke();
+                    roots.push(go); pins.push(holdObj(go));
+                }
+                if (i % 50 === 49) yield;
+            }
+        } finally { release(); }
+        const rows = gxNamedRows(roots, (g) => tryGetObjectName(g));
+        rows.sort((a, b) => a.name.localeCompare(b.name));
+        for (const r of rows) r.make = () => gxWrap(r.item);
+        const old = GX.memo.get("Scene");
+        if (old) old.release();
+        GX.memo.set("Scene", { at: Date.now(), value: rows, release: () => pins.forEach((p) => p()) });
+        return rows;
+    }
+    function* gxScanObjects() {
+        const all = gxClassName("UnityEngine.Resources").method("FindObjectsOfTypeAll", 1).invoke(gxClassName("UnityEngine.Object").type.object);
+        const release = holdObj(all), types = new Map(), isComponent = new Map();
+        try {
+            for (let i = 0; i < all.length; i++) {
+                const o = all.get(i);
+                if (gxAlive(o)) {
+                    const k = o.class, t = k.name;
+                    if (!isComponent.has(t)) isComponent.set(t, gxIs(k, "Component"));
+                    if (!isComponent.get(t)) {
+                        if (!types.has(t)) types.set(t, []);
+                        types.get(t).push(o);
+                    }
+                }
+                if (i % 100 === 99) yield;
+            }
+        } catch (e) { release(); throw e; }
+        gxRetire(release);
+        GX.memo.set("Objects", { at: Date.now(), value: types });
+        return types;
+    }
+    const gxSceneRoots = () => gxMemo("Scene", 5000, gxScanScene);
+    const gxObjectTypes = () => gxMemo("Objects", 60000, gxScanObjects);
+    function* gxObjectRows(typeName) {
+        const types = yield* gxObjectTypes();
+        const list = types.get(typeName);
+        if (!list) throw new Error('no loaded objects of type "' + typeName + '"');
+        const key = "Objects/" + typeName, hit = GX.memo.get(key);
+        if (hit && hit.src === list) return hit.rows;
+        const names = [];
+        for (let i = 0; i < list.length; i++) { names.push({ o: list[i], n: gxAlive(list[i]) ? tryGetObjectName(list[i]) : "" }); if (i % 100 === 99) yield; }
+        names.sort((a, b) => String(a.n).localeCompare(String(b.n)));
+        const rows = gxNamedRows(names, (x) => x.n);
+        for (const r of rows) r.make = () => gxWrap(r.item.o);
+        GX.memo.set(key, { src: list, rows });
+        return rows;
+    }
+    let gxClassCache = null;
+    function gxClasses() {
+        if (gxClassCache) return gxClassCache;
+        const game = gxNamedRows(Main.classes.filter((c) => c.name !== "<Module>"), (c) => c.type.name);
+        game.sort((a, b) => a.name.localeCompare(b.name));
+        for (const r of game) r.make = () => ({ t: "class", v: r.item });
+        const other = [];
+        for (const asm of Il2Cpp.domain.assemblies) {
+            if (asm.name === "Assembly-CSharp") continue;
+            other.push({ name: asm.name, make: () => ({ t: "asm", v: asm }) });
+        }
+        other.sort((a, b) => a.name.localeCompare(b.name));
+        gxClassCache = game.concat(other);
+        return gxClassCache;
+    }
+    function gxStaticRows(klass) {
+        const rows = [];
+        if (klass.isGeneric && !klass.isInflated) return rows;
+        for (const f of klass.fields) {
+            if (!f.isStatic) continue;
+            rows.push({ name: f.name, make: () => {
+                if (f.isLiteral) return gxWrap(f.value);
+                if (f.isThreadStatic || klass.staticFieldsData.isNull()) return { t: "value", v: null, text: "unset" };
+                const vc = f.type.class;
+                if (vc.isValueType && vc.valueTypeSize > Process.pointerSize) {
+                    const buf = Memory.alloc(vc.valueTypeSize);
+                    Il2Cpp.exports.fieldGetStaticValue(f.handle, buf);
+                    const value = new Il2Cpp.ValueType(buf, f.type);
+                    value.keep = buf;
+                    return gxWrap(value);
+                }
+                return gxWrap(f.value, { get: () => f.value, set: (x) => { f.value = x; } });
+            } });
+        }
+        return rows;
+    }
+    function* gxRows(node, path) {
+        if (node.t === "go") return gxGameObjectRows(node.v);
+        if (node.t === "arr") return { length: node.v.length, at: (i) => gxElementRow(i, node.v) };
+        if (node.t === "list") {
+            const items = gxTry(node.v, "_items", "items"), size = gxTry(node.v, "_size", "size");
+            return { length: size, at: (i) => gxElementRow(i, items) };
+        }
+        if (node.t === "dict") return gxDictRows(node.v);
+        if (node.t === "class") return gxStaticRows(node.v);
+        if (node.t === "asm") {
+            const rows = gxNamedRows(node.v.image.classes.filter((c) => c.name !== "<Module>"), (c) => c.type.name);
+            rows.sort((a, b) => a.name.localeCompare(b.name));
+            for (const r of rows) r.make = () => ({ t: "class", v: r.item });
+            return rows;
+        }
+        if (node.t === "root") {
+            const which = path[0];
+            if (which === "Scene") return yield* gxSceneRoots();
+            if (which === "Classes") return gxClasses();
+            if (which === "Objects") {
+                const types = yield* gxObjectTypes();
+                return [...types.keys()].sort().map((t) => ({ name: t, make: () => ({ t: "objtype", v: t }) }));
+            }
+        }
+        if (node.t === "objtype") return yield* gxObjectRows(node.v);
+        if (["obj", "sprite", "texture", "audio", "font", "textasset"].includes(node.t)) return gxFieldRows(node.v);
+        return [];
+    }
+    const gxLen = (rows) => rows.length;
+    const gxAt = (rows, i) => (rows.at && !Array.isArray(rows) ? rows.at(i) : rows[i]);
+    function gxFind(rows, seg) {
+        if (!Array.isArray(rows)) { const i = Number(seg); return Number.isInteger(i) && i >= 0 && i < rows.length ? rows.at(i) : null; }
+        return rows.find((r) => r.name === seg) || null;
+    }
+    function* gxNode(path) {
+        if (!GX_ROOTS.includes(path[0]) || path[0] === "Resources") throw new Error("not an explorer path: " + path.join("/"));
+        let node = { t: "root" };
+        for (let i = 1; i < path.length; i++) {
+            const row = gxFind(yield* gxRows(node, path), path[i]);
+            if (!row) throw new Error('"' + path.slice(0, i + 1).join("/") + '" no longer exists');
+            node = row.make();
+            yield;
+        }
+        return node;
+    }
+    const GX_LEAF_KIND = { sprite: "sprite", texture: "texture", audio: "audio", value: "value", text: "text", font: "font", textasset: "text" };
+    function gxOut(row, node, path) {
+        const kind = GX_LEAF_KIND[node.t] || null;
+        const out = { key: row.name, label: row.name, leaf: !!kind, kind };
+        if (row.element && node.v && node.v.handle) { const n = gxUnityName(node.v); if (n) out.label = row.name + "  " + n; }
+        if (node.t === "value" || node.t === "text") out.label = row.name + " = " + node.text;
+        if (kind) {
+            const segs = [...path, row.name].map(gxEnc);
+            out.resolvesTo = { category: "ui", target: "Game/" + segs.join("/"), className: "Game", fieldName: segs.join("/"), slot: "" };
+            if (kind === "font") { const f = "Loaded/" + gxEnc(tryGetObjectName(node.v)); out.resolvesTo = { category: "ui", target: "Fonts/" + f, className: "Fonts", fieldName: f, slot: "" }; }
+        }
+        return out;
+    }
+    function* gxList(path, offset, limit) {
+        let nodes = [], total = 0, cacheable = false;
+        if (path.length === 0) {
+            nodes = GX_ROOTS.map((k) => ({ key: k, label: k, leaf: false }));
+            total = nodes.length;
+        } else if (path[0] === "Main") {
+            const all = gxMainNodes(path);
+            total = all.length; nodes = all.slice(offset, offset + limit);
+            cacheable = !all.some((n) => n.key === "(scanning)");
+        } else if (path[0] === "Resources") {
+            const res = resourceBrowse(path.slice(1));
+            total = res.nodes.length; nodes = res.nodes.slice(offset, offset + limit); cacheable = true;
+        } else {
+            const node = yield* gxNode(path);
+            const rows = yield* gxRows(node, path);
+            total = gxLen(rows);
+            const plain = path.length === 1 && path[0] !== "Scene" ? true : node.t === "asm";
+            for (let i = offset; i < Math.min(total, offset + limit); i++) {
+                const row = gxAt(rows, i);
+                if (plain) nodes.push({ key: row.name, label: row.name, leaf: false });
+                else if (node.t === "objtype" || path[0] === "Scene" && path.length === 1) nodes.push(gxOut(row, row.make(), path));
+                else {
+                    try { nodes.push(gxOut(row, row.make(), path)); }
+                    catch (e) { nodes.push({ key: row.name, label: row.name + " = unreadable", leaf: true, kind: "value" }); }
+                }
+                if (i % 10 === 9) yield;
+            }
+            cacheable = plain;
+        }
+        let h = 5381;
+        const sigText = total + "|" + nodes.map((n) => n.label).join("|");
+        for (let i = 0; i < sigText.length; i++) h = ((h << 5) + h + sigText.charCodeAt(i)) | 0;
+        return { ok: true, nodes, total, cacheable, sig: String(h >>> 0) };
+    }
+    function* gxBuildIndex() {
+        const add = (path, leaf, kind) => { GX.index.set(path.join("\u0001"), [leaf ? 1 : 0, kind || ""]); };
+        for (const p of resourcePathList()) add(["Resources", ...p.split("/")], true, "");
+        for (const r of gxClasses()) add(["Classes", r.name], false, "");
+        const types = yield* gxObjectTypes();
+        const queue = [];
+        for (const [typeName, list] of types) {
+            const rows = yield* gxObjectRows(typeName);
+            add(["Objects", typeName], false, "");
+            for (const r of rows) {
+                const o = r.item.o;
+                if (!gxAlive(o)) continue;
+                const node = gxWrap(o), path = ["Objects", typeName, r.name];
+                add(path, !!GX_LEAF_KIND[node.t], GX_LEAF_KIND[node.t]);
+                if (gxIs(o.class, "ScriptableObject") || (node.t === "go" && !o.method("get_activeInHierarchy", 0).invoke())) queue.push({ node, path, depth: 0 });
+                GX.seen++;
+                yield;
+            }
+        }
+        const done = new Set();
+        while (queue.length && GX.index.size < 40000) {
+            const { node, path, depth } = queue.shift();
+            if (node.v.handle) {
+                if (node.v instanceof Il2Cpp.Object && !gxAlive(node.v)) continue;
+                const h = node.v.handle.toString();
+                if (done.has(h)) continue;
+                done.add(h);
+            }
+            try {
+                const rows = yield* gxRows(node, path);
+                for (let i = 0; i < Math.min(gxLen(rows), 200); i++) {
+                    const row = gxAt(rows, i), child = row.make(), childPath = [...path, row.name];
+                    if (child.t === "value" || child.t === "text") continue;
+                    add(childPath, !!GX_LEAF_KIND[child.t], GX_LEAF_KIND[child.t]);
+                    if (depth < 5 && !GX_LEAF_KIND[child.t]) queue.push({ node: child, path: childPath, depth: depth + 1 });
+                    yield;
+                }
+            } catch (e) {}
+            yield;
+        }
+        return { ok: true, size: GX.index.size };
+    }
+    function* gxInspect(path) {
+        const node = yield* gxNode(path);
+        if (node.t === "sprite" || node.t === "texture") return { ok: true, kind: "image" };
+        if (node.t === "audio" || node.t === "font") return { ok: true, kind: node.t };
+        if (node.t === "text") return { ok: true, kind: "text", text: node.full, editable: !!(node.ref && node.ref.set) };
+        if (node.t === "textasset") return { ok: true, kind: "text", text: String(node.v.method("get_text", 0).invoke().content), editable: false };
+        if (node.t === "value") return { ok: true, kind: "info", text: node.text };
+        const rows = yield* gxRows(node, path), lines = [node.v && node.v.class ? node.v.class.name : node.t];
+        for (let i = 0; i < Math.min(gxLen(rows), 60); i++) {
+            const row = gxAt(rows, i);
+            try { const c = row.make(); lines.push(row.name + (c.t === "value" || c.t === "text" ? " = " + c.text : "  >")); }
+            catch (e) { lines.push(row.name + " = unreadable"); }
+        }
+        return { ok: true, kind: "info", text: lines.join("\n") };
+    }
+    function* gxWriteText(path, text) {
+        const node = yield* gxNode(path);
+        if (node.t !== "text" || !node.ref || !node.ref.set) throw new Error("text not editable");
+        node.ref.set(Il2Cpp.string(text));
+        return { ok: true };
+    }
+    function gxHolder(segs) {
+        const path = segs.map(gxDec), label = "Game/" + path.join("/");
+        const walk = gxNode(path);
+        let step = walk.next();
+        while (!step.done) step = walk.next();
+        const node = step.value;
+        if (node.t !== "sprite" && node.t !== "texture") throw new Error(label + " is not a sprite or texture");
+        const texSlot = node.t === "texture", write = node.ref && node.ref.set;
+        return {
+            label, readOnly: !write,
+            get: () => { const v = write ? node.ref.get() : node.v; return texSlot ? tapSpriteFromTexture(v) : v; },
+            set: (s) => {
+                if (!write) throw new Error(label + " has no holder here; open via the referencing object");
+                write(texSlot ? s.method("get_texture", 0).invoke() : s);
+            }
+        };
+    }
+    const gxPlain = (label) => String(label).replace(/\s*\[[^\]]*\]\s*$/, "").trim();
+    const gxLegacy = (path) => {
+        const r = rpc.exports.spriteBrowseReal(path);
+        if (!r || !r.ok) throw new Error((r && r.error) || "can't open " + path.join("/"));
+        return r.nodes;
+    };
+    let gxRescanAt = 0;
+    function gxRescan(which) {
+        if (Date.now() - gxRescanAt < 60000) return;
+        gxRescanAt = Date.now();
+        if (which === "Atlas" && loadedSpriteIndex) assetScanNow().catch((e) => console.log("[assets] atlas rescan failed: " + e));
+        if (which === "Audio" && FILE_STORE.index.has("audio")) fileScanNow("audio").then((r) => FILE_STORE.index.set("audio", r)).catch((e) => console.log("[assets] audio rescan failed: " + e));
+    }
+    function gxInfoRows(asset) {
+        const rows = [];
+        const add = (name, value) => rows.push({ key: "(info" + rows.length + ")", label: name + " = " + value, leaf: true, kind: "value" });
+        const walk = (v, prefix, depth) => {
+            for (const r of gxFieldRows(v)) {
+                let n;
+                try { n = r.make(); } catch (e) { continue; }
+                const name = prefix + r.name;
+                if (n.t === "value") add(name, n.text);
+                else if (n.t === "text") add(name, n.full);
+                else if (depth > 0) continue;
+                else if (n.t === "obj" && /Stats$/.test(r.name) && n.v) walk(n.v, name + " / ", 1);
+                else if ((r.name === "statTexts" || r.name === "attributeTexts") && n.t === "arr") {
+                    for (let tier = 0; tier < n.v.length; tier++) {
+                        const list = n.v.get(tier);
+                        if (!list || list.isNull()) continue;
+                        for (let i = 0; i < list.length; i++) {
+                            const text = list.get(i);
+                            if (!text || text.isNull()) continue;
+                            const read = (f) => { const s = text.field(f).value; return s && !s.isNull() ? s.content : ""; };
+                            add(r.name + " " + tier + " / " + read("name"), read("value"));
+                        }
+                    }
+                }
+            }
+        };
+        walk(asset, "", 0);
+        return rows;
+    }
+    function gxMainNodes(path) {
+        const folder = (key) => ({ key, label: key, leaf: false });
+        const [, section, ...rest] = path;
+        if (!section) return ["Items", "Enemies", "Atlas", "Audio", "Class"].map(folder);
+        if (section === "Items" || section === "Enemies") {
+            if (rest[1] === "info") {
+                const found = (section === "Items" ? findItemObjectByInput : findEnemyObjectByInput)(rest[0]);
+                if (!found.match) throw new Error('"' + rest[0] + '" is not loaded');
+                return gxInfoRows(found.match);
+            }
+            const nodes = gxLegacy([section === "Items" ? "Item" : "Enemy", ...rest]);
+            if (!rest.length) {
+                const count = new Map();
+                for (const n of nodes) count.set(n.name, (count.get(n.name) || 0) + 1);
+                return nodes.map((n) => { const unique = n.name && count.get(n.name) === 1; return { key: unique ? n.name : n.key, label: unique ? n.name : (n.name ? n.name + "  " : "") + n.id, leaf: false }; });
+            }
+            const out = nodes.map((n) => ({ ...n, label: n.key === "(this)" ? "own sprite" : gxPlain(n.label) }));
+            return rest.length === 1 ? out.concat(folder("info")) : out;
+        }
+        if (section === "Atlas" || section === "Audio") {
+            gxRescan(section);
+            let nodes = gxLegacy([section, ...rest]);
+            if (section === "Atlas" && rest.length === 1 && nodes.length === 1 && !nodes[0].leaf && nodes[0].key !== "(scanning)") nodes = gxLegacy([section, rest[0], nodes[0].key]);
+            return nodes.map((n) => n.key === "(scanning)" ? { key: n.key, label: "loading...", leaf: true, kind: "value" }
+                : { ...n, label: n.key === "@whole" ? "whole sheet" : n.leaf ? n.key : gxPlain(n.label) });
+        }
+        if (section !== "Class") throw new Error('unknown folder "Main/' + section + '"');
+        const [cls, field] = rest;
+        const spriteFields = getSpriteClassStructure();
+        if (spriteFields.error) throw new Error(spriteFields.error);
+        const hasSprites = spriteFields.classNames.indexOf(cls) >= 0, images = assetImageFields().filter((f) => f.className === cls);
+        if (!cls) return [...new Set([...spriteFields.classNames, ...assetImageFields().map((f) => f.className)])].sort().map(folder);
+        let nodes;
+        if (!field) {
+            nodes = hasSprites ? gxLegacy([cls]) : [];
+            if (images.length) nodes = nodes.concat(gxLegacy(["Images", cls]));
+        } else nodes = gxLegacy(images.some((f) => f.fieldName === field) ? ["Images", cls, field] : [cls, field]);
+        return nodes.map((n) => ({ ...n, label: n.key }));
+    }
     const BP_BASES = ["Bullet", "Hazard", "Ground", "Entity"];
     const BP_TEX_RE = /blocks|bullets/i;
     const BP = { types: null };
@@ -18810,7 +22231,7 @@ void probeRestore (GumInvocationContext * ic)
         if (!base && lastSpawnPosition) {
             try { base = { x: lastSpawnPosition.field("x").value, y: lastSpawnPosition.field("y").value }; } catch (e) { base = null; }
         }
-        if (!base) return { error: "no position yet; enter a run (or a map once) so there is a position to spawn at" };
+        if (!base) return { error: "position unavailable (run or map load required)" };
         return { x: base.x + off.x, y: base.y + off.y, base: { x: base.x, y: base.y } };
     }
     function blkPosOf(comp) {
@@ -18979,6 +22400,8 @@ void probeRestore (GumInvocationContext * ic)
         return out;
     }
     function blkDefaultsImpl(name) {
+        const beam = String(cleanStr(name) || "");
+        if (BEAM_BULLETS[beam.toLowerCase()]) return { ok: true, name: beam, cls: "beam", collision: true, ai: true, orbits: false };
         const found = blkFindBullet(cleanStr(name));
         if (!found) return { ok: false, error: "bullet not found" };
         const o = found.obj;
@@ -19103,13 +22526,13 @@ void probeRestore (GumInvocationContext * ic)
             try {
                 if (!m.isStatic || m.parameterCount !== 1 || m.parameters[0].type.name !== "Bullet") continue;
                 const nm = m.name;
-                Interceptor.attach(m.virtualAddress, { onEnter(args) {
+                Interceptor.attach(m.virtualAddress, function (args) {
                     const w = BLK.watch;
                     if (!w || String(args[0]) !== w.handle) return;
                     let bt = [];
                     try { bt = Thread.backtrace(this.context, Backtracer.ACCURATE).slice(0, 8).map((a) => base ? "0x" + a.sub(base).toString(16) : String(a)); } catch (e) {}
                     if (w.hits.length < 8) w.hits.push({ fn: nm, tSec: Number(((Date.now() - w.t0) / 1000).toFixed(2)), callers: bt });
-                } });
+                });
                 BLK.hooks.push(nm);
             } catch (e) {}
         }
@@ -19117,7 +22540,9 @@ void probeRestore (GumInvocationContext * ic)
     }
     function blkSpawnBulletImpl(cfg) {
         cfg = cfg || {};
-        if (!npcRunReady()) return { ok: false, error: "enter a run first (the bullet manager only exists in a run)" };
+        if (!npcRunReady()) return { ok: false, error: "active run required (bullet manager)" };
+        const beam = BEAM_BULLETS[String(cleanStr(cfg.name) || "").toLowerCase()];
+        if (beam) return beamBulletSpawn(cfg, beam);
         const found = blkFindBullet(cleanStr(cfg.name));
         if (!found) return { ok: false, error: "bullet \"" + cleanStr(cfg.name) + "\" not found - use BROWSE (BULLET) for the list" };
         const bp = blkBasePos(cfg);
@@ -19161,7 +22586,7 @@ void probeRestore (GumInvocationContext * ic)
             try { for (const c of blkColliders(bpGoOf(bullet))) { try { c.method("set_enabled", 1).invoke(false); n++; } catch (e) {} } } catch (e) {}
             rep.collision = n > 0 ? "off (" + n + " colliders disabled)" : "could not disable";
         }
-        const lifeIn = cleanNum(cfg.life);
+        const lifeIn = cleanNum(String(cfg.life === undefined || cfg.life === null ? "" : cfg.life).split("/").pop());
         if (orbit) {
             const life = lifeIn === null ? 30 : lifeIn;
             try { bullet.field("dissipateTime").value = life; } catch (e) {}
@@ -19246,11 +22671,18 @@ void probeRestore (GumInvocationContext * ic)
     function blkSetOverrideImpl(name) {
         const nm = cleanStr(name);
         if (!nm) {
-            BLK.override.on = false; BLK.override.obj = null; BLK.override.name = null;
+            BLK.override.on = false; BLK.override.beam = null; BEAM_QUEUE.length = 0; BLK.override.obj = null; BLK.override.name = null;
             return { ok: true, override: "off" };
+        }
+        const beam = BEAM_BULLETS[nm.toLowerCase()];
+        if (beam) {
+            BLK.override.obj = null; BLK.override.name = nm; BLK.override.beam = beam; BLK.override.on = true;
+            const ok = !!npcEnsureBulletHook();
+            return { ok, override: nm, hooked: ok, note: beam === "Annihilator" ? "new shots become beams, up to 3 at once" : "your team's new shots become beams, up to 3 at once" };
         }
         const found = blkFindBullet(nm);
         if (!found) return { ok: false, error: "bullet \"" + nm + "\" not found" };
+        BLK.override.beam = null;
         BLK.override.obj = pinObj(found.obj);
         BLK.override.name = found.name;
         BLK.override.on = true;
@@ -19305,14 +22737,91 @@ void probeRestore (GumInvocationContext * ic)
         copy.method("get_transform", 0).invoke().method("set_position", 1).invoke(makeFloatStruct(V3, { x, y, z: 0 }));
         return copy;
     }
+    const BLK_TERRAIN = { tile: null, water: "waterPrefab", "city water": "cityWaterPrefab", lava: "chasmLavaPrefab" };
+    BLK.tiles = [];
+    function blkLive(o) { return !!o && !o.handle.isNull(); }
+    function blkPlaceTerrain(kind, cfg) {
+        ensureWorldGenClasses();
+        const bp = blkBasePos(cfg);
+        if (bp.error) return { ok: false, error: bp.error };
+        const liquid = BLK_TERRAIN[kind];
+        const width = Math.max(1, Math.min(64, Math.round(cleanNum(cfg.scaleX) || (liquid ? 4 : 1))));
+        const height = Math.max(1, Math.min(32, Math.round(cleanNum(cfg.scaleY) || (liquid ? 2 : 1))));
+        const left = Math.floor(bp.x), top = Math.floor(bp.y);
+        if (liquid) {
+            const prefab = Main.class("WorldGenerator").field("instance").value.field(liquid).value;
+            if (!blkLive(prefab)) return { ok: false, error: liquid + " is null" };
+            const inst = blkInstantiate(prefab, left, top);
+            const body = getComponentOf(inst, Main.class("Liquid").type.object);
+            if (!blkLive(body)) return { ok: false, error: "Liquid component not found on " + liquid };
+            inst.method("SetActive", 1).invoke(true);
+            new Il2Cpp.Object(body.handle).method("gqd", 6).invoke(makeVector2Int(left, top), width, height, false, 0, 0);
+            pinObj(inst);
+            BLK.spawned.push(inst);
+            return { ok: true, block: kind, position: { x: left, y: top }, width, depth: height };
+        }
+        const all = bpFindClass("UnityEngine.Object").methods.find((m) => m.name === "FindObjectsByType" && m.parameterCount === 3);
+        const unity = (assembly, name) => Il2Cpp.domain.assembly(assembly).image.class(name);
+        const Tilemap = unity("UnityEngine.TilemapModule", "UnityEngine.Tilemaps.Tilemap");
+        const solids = all.invoke(unity("UnityEngine.TilemapModule", "UnityEngine.Tilemaps.TilemapCollider2D").type.object, 0, 0);
+        let map = null;
+        for (let i = 0; !map && i < solids.length; i++) {
+            const found = getComponentOf(new Il2Cpp.Object(solids.get(i).handle).method("get_gameObject").invoke(), Tilemap.type.object);
+            if (blkLive(found)) map = new Il2Cpp.Object(found.handle);
+        }
+        if (!map) return { ok: false, error: "no solid tilemap (active run required)" };
+        const visuals = all.invoke(Main.class("WorldVisual").type.object, 0, 0);
+        let set = null;
+        for (let i = 0; !set && i < visuals.length; i++) {
+            const visual = new Il2Cpp.Object(visuals.get(i).handle);
+            if (!visual.field("hasCollision").value) continue;
+            const sets = visual.field("world").value.field("assets").value.field("bakedTiles").value;
+            for (let n = 0; !set && n < sets.length; n++) {
+                const candidate = sets.get(n);
+                if (blkLive(candidate) && candidate.field("colliderType").value.field("value__").value !== 0) set = candidate;
+            }
+        }
+        if (!set) return { ok: false, error: "solid tile set not found" };
+        const palette = set.field("palette").value, lut = set.field("lut").value;
+        const offsets = set.class.field("neighborOffsets").value;
+        const Tile = unity("UnityEngine.TilemapModule", "UnityEngine.Tilemaps.Tile");
+        const make = WorldGenCoreImage.class("UnityEngine.ScriptableObject").methods
+            .find((m) => m.name === "CreateInstance" && m.parameterCount === 1 && !m.isGeneric);
+        const made = new Map();
+        const tileFor = (x, y) => {
+            let mask = 0;
+            for (let bit = 0; offsets && bit < offsets.length; bit++) {
+                const at = offsets.get(bit), nx = x + at.field("x").value, ny = y + at.field("y").value;
+                if (nx >= 0 && nx < width && ny >= 0 && ny < height) mask |= 1 << bit;
+            }
+            const index = lut && mask < lut.length ? lut.get(mask) : 0;
+            let tile = made.get(index);
+            if (!tile) {
+                tile = new Il2Cpp.Object(make.invoke(Tile.type.object).handle);
+                tile.field("m_Sprite").value = palette.get(index < palette.length ? index : 0);
+                tile.field("m_ColliderType").value = makeValueStruct(Tile.field("m_ColliderType").type.class, { value__: 2 });
+                pinObj(tile);
+                made.set(index, tile);
+            }
+            return tile;
+        };
+        const tiles = sandboxNoTiles(width * height);
+        for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) tiles.set(y * width + x, tileFor(x, y));
+        const base = map.method("get_transform").invoke().method("get_position").invoke();
+        const x = Math.floor(bp.x - base.field("x").value), y = Math.floor(bp.y - base.field("y").value);
+        sandboxSetTiles(map, x, y, width, height, tiles);
+        BLK.tiles.push({ map, x, y, width, height });
+        return { ok: true, block: kind, cell: { x, y }, width, height };
+    }
     function blkSpawnBlockImpl(cfg) {
         cfg = cfg || {};
         const want = String(cleanStr(cfg.name) || "").trim().toLowerCase();
         if (!want) return { ok: false, error: "block name required - use BROWSE (GROUND)" };
+        if (Object.prototype.hasOwnProperty.call(BLK_TERRAIN, want)) return blkPlaceTerrain(want, cfg);
         const list = blkGroundEntries();
         const found = list.find((e) => e.name.toLowerCase() === want) || list.find((e) => e.name.toLowerCase().indexOf(want) >= 0);
         if (!found) return { ok: false, error: "block \"" + want + "\" not found" };
-        if (found.rail) return { ok: false, error: found.name + " is a rail block: it needs its rail parent (rail, joints, receptor) set up, which isn't done yet" };
+        if (found.rail) return { ok: false, error: found.name + " is a rail block: it needs its rail parent (rail, joints, receptor) set up, unsupported" };
         const bp = blkBasePos(cfg);
         if (bp.error) return { ok: false, error: bp.error };
         const inst = blkInstantiate(found.go, bp.x, bp.y);
@@ -19345,6 +22854,10 @@ void probeRestore (GumInvocationContext * ic)
         let n = 0;
         for (const go of BLK.spawned) { try { destroy.invoke(go); n++; } catch (e) {} }
         BLK.spawned = [];
+        for (const placed of BLK.tiles) {
+            try { sandboxSetTiles(placed.map, placed.x, placed.y, placed.width, placed.height, sandboxNoTiles(placed.width * placed.height)); n++; } catch (e) {}
+        }
+        BLK.tiles = [];
         return { ok: true, destroyed: n };
     }
     function blkCatalogImpl(kind) {
@@ -19352,16 +22865,376 @@ void probeRestore (GumInvocationContext * ic)
             const types = bpTypes();
             const bullet = types.bases.Bullet;
             const deep = blkBulletObjectsDeep();
-            console.log("[bullets] catalog: " + deep.length + " bullets (" + blkBulletObjects().length + " loaded directly)" + (BLK.deepTruncated ? " - deep scan hit its time cap" : ""));
-            return deep.map((e) => {
+            console.log("[bullets] catalog: " + deep.length + " bullets (" + blkBulletObjects().length + " loaded directly)" + (BLK.deepTruncated ? "; deep scan time limit reached" : ""));
+            const beams = ["AnnihilatorBeam", "NovaBeam", "SiphonBeam"].map((n) => ({ name: n, display: n + "  (weapon beam, one shot, auto aim)" }));
+            return beams.concat(deep.map((e) => {
                 let cls = "", dmg = null;
                 try { dmg = e.obj.field("damage").value; } catch (x) {}
                 try { const m = e.obj.field("model").value; if (bullet && bpLive(m)) { const c = getComponentOf(m, bullet.type.object); if (bpLive(c)) cls = c.class.name; } } catch (x) {}
                 return { name: e.name, display: e.name + "  (" + cls + (dmg !== null ? ", dmg " + dmg : "") + (e.via ? ", via " + e.via : "") + ")" };
-            }).sort((a, b) => a.name < b.name ? -1 : 1);
+            })).sort((a, b) => a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1);
         }
-        return blkGroundEntries().filter((e) => !e.rail).map((e) => ({ name: e.name, display: e.name + "  (" + e.cls + (e.clone ? ", live copy" : "") + ")" }));
+        const terrain = Object.keys(BLK_TERRAIN).map((n) => ({ name: n, display: n + (BLK_TERRAIN[n] ? "  (liquid; scale = width, depth)" : "  (terrain; scale = width, height)") }));
+        return terrain.concat(blkGroundEntries().filter((e) => !e.rail).map((e) => ({ name: e.name, display: e.name + "  (" + e.cls + (e.clone ? ", live copy" : "") + ")" })));
     }
+    const BEAMS = [], BEAM_QUEUE = [];
+    const BEAM_STATS = { Nova: { damage: 40, cooldown: 0.1, mej: 80, mek: 0.2 }, Siphon: { damage: 40, cooldown: 12, mej: 60, mek: 0.5 } };
+    let beamHook = null;
+    function cannonParts(go, name) {
+        const k = bpFindClass(name), out = [];
+        const found = go.method("GetComponentsInternal", 6).invoke(k.type.object, true, true, true, false, NULL);
+        const all = new Il2Cpp.Array(found.handle);
+        for (let i = 0; i < all.length; i++) out.push(all.get(i));
+        return out;
+    }
+    function beamStrip(b) {
+        const beam = b.mod.field("beam").value;
+        const keep = (b.kind === "Siphon" ? ["beamCore", "beamCoreGlow"] : []).map((n) => b.mod.field(n).value.handle);
+        for (const r of cannonParts(b.go, "UnityEngine.SpriteRenderer")) {
+            if (keep.some((h) => h.equals(r.handle))) continue;
+            if (!r.method("get_transform").invoke().method("IsChildOf", 1).invoke(beam)) r.method("set_enabled").invoke(false);
+        }
+    }
+    function beamPin(b) {
+        const tf = b.go.method("get_transform").invoke();
+        const z = tf.method("get_position").invoke().field("z").value;
+        tf.method("set_position").invoke(makeFloatStruct(CoreImage.class("UnityEngine.Vector3"), { x: b.at.x, y: b.at.y, z }));
+    }
+    function beamShooting(b) {
+        if (b.cannon) return String(b.comp.field("gws").value) === "Firing";
+        return !!b.mod.field(b.kind === "Siphon" ? "mgi" : "mfj").value;
+    }
+    function cannonTiming(b) {
+        const state = String(b.comp.field("gws").value);
+        if (state !== b.phase) { b.phase = state; b.phaseAt = Date.now(); }
+        const want = state === "Charging" ? b.charge : (state === "Firing" ? b.fire : null);
+        if (want === null) return;
+        const left = want - (Date.now() - b.phaseAt) / 1000;
+        b.comp.field("gwv").value = left > 0 ? left : 0;
+    }
+    function beamWatchShot(b) {
+        const on = beamShooting(b), now = Date.now();
+        if (on && !b.fired) { b.fired = now; b.charged = (now - b.t0) / 1000; }
+        if (!b.fired || b.doneAt) return;
+        if (on) { b.lastOn = now; b.offAt = 0; }
+        else if (!b.offAt) {
+            b.offAt = now;
+            if (b.kind === "Siphon" && b.fire !== null) { b.mod.field("cooldown").value = 0.05; b.mod.field("mgg").value.method("ext").invoke(); }
+        }
+        const length = b.fire !== null ? b.fire : (b.kind === "Nova" ? 1.5 : null);
+        if (length !== null ? now - b.fired >= length * 1000 || (!on && now - b.offAt > 3000) : !on) {
+            b.doneAt = now;
+            console.log("[beam bullet] " + b.kind + " charged " + b.charged.toFixed(1) + "s, fired " + (((b.lastOn || now) - b.fired) / 1000).toFixed(1) + "s");
+        }
+    }
+    const BEAM_BULLETS = { novabeam: "Nova", siphonbeam: "Siphon", annihilatorbeam: "Annihilator" };
+    function beamTimes(v) {
+        const p = String(v === undefined || v === null ? "" : v).split("/").map(cleanNum);
+        const ok = (n) => n !== null && n > 0 ? n : null;
+        return p.length > 1 ? { charge: ok(p[0]), fire: ok(p[1]) } : { charge: null, fire: ok(p[0]) };
+    }
+    function beamDummy(b, x, y) {
+        if (!SUBSYSTEM.enemy.ready || !fpa) return;
+        const found = resolveEnemyInputFlexible("Box");
+        if (!found.match) return console.log("[beam bullet] no dummy: Box " + found.reason);
+        const rr = resolveSpawnRarityArg(found.match, null);
+        let go;
+        sandboxSpawnRequest = { enemyObj: found.match, rarity: rr.arg, npc: true, config: { enemyName: null, targetRarity: null, duplicateCount: 0, health: null, contactDamage: null, damageScale: null, forceBroken: false, team: null, targetsSameTeam: null } };
+        try { go = fpa.invoke(found.match, makeVector2(x, y), rr.arg, rr.boostArg); }
+        finally { sandboxSpawnRequest = null; }
+        const comp = go && !go.handle.isNull() ? getComponentOf(go, EnemyTypeObject) : null;
+        if (!comp || comp.handle.isNull()) return;
+        b.dummy = { go, comp };
+        try {
+            npcSetTeam(comp, b.team === 1 ? 0 : 1);
+            comp.field("contactDamage").value = 0;
+            const rb = comp.field("rigidbody").value;
+            if (!rb.handle.isNull()) rb.method("set_bodyType", 1).invoke(2);
+            beamDummyKeep(b);
+        } catch (e) { console.log("[beam bullet] dummy setup: " + e); }
+    }
+    function beamDummyKeep(b) {
+        const d = b.dummy;
+        if (!d || !blkAlive(d.go)) return;
+        d.comp.field("maxHealth").value = 1e9;
+        d.comp.field("health").value = 1e9;
+        for (const r of cannonParts(d.go, "UnityEngine.Renderer")) r.method("set_enabled").invoke(false);
+    }
+    let beamFinderHook = null;
+    function beamAim(b) {
+        const d = b.dummy;
+        if (!d || !blkAlive(d.go)) return;
+        const tf = b.cannon ? b.comp.field("targetFinder").value : b.mod.field("targetFinder").value;
+        if (tf.handle.isNull()) return;
+        tf.field("target").value = d.comp;
+        tf.field("canSeeTarget").value = true;
+        const list = tf.field("targetList").value;
+        if (!list.handle.isNull() && !list.method("Contains", 1).invoke(d.comp)) list.method("Add", 1).invoke(d.comp);
+    }
+    function beamHookFinder() {
+        if (beamFinderHook) return;
+        beamFinderHook = Interceptor.attach(Main.class("TargetFinder").method("bph", 0).virtualAddress, {
+            onEnter(args) { this.tf = args[0].toString(); },
+            onLeave() {
+                for (const b of BEAMS) {
+                    if (!b.dummy) continue;
+                    try { const tf = (b.cannon ? b.comp : b.mod).field("targetFinder").value; if (tf.handle.toString() === this.tf) beamAim(b); }
+                    catch (e) { b.error = b.error || "aim: " + e; }
+                }
+            }
+        });
+    }
+    function beamReport(b) {
+        if (!b.dummy) return console.log("[beam bullet] " + b.kind + ": no dummy" + (b.error ? " (" + b.error + ")" : ""));
+        try {
+            const tf = (b.cannon ? b.comp : b.mod).field("targetFinder").value, t = tf.field("target").value;
+            const d = blkPosOf(b.dummy.comp), o = blkPosOf(b.cannon ? b.comp : b.mod);
+            console.log("[beam bullet] " + b.kind + ": dummy " + Math.hypot(d.x - o.x, d.y - o.y).toFixed(1) + " away, targeted " + (!t.handle.isNull() && t.handle.equals(b.dummy.comp.handle)) + (b.cannon ? ", state " + b.comp.field("gws").value : ", firing " + beamShooting(b)) + (b.error ? ", " + b.error : ""));
+        } catch (e) { console.log("[beam bullet] report: " + e); }
+    }
+    function beamNeedsDummy(x, y, team, follow) {
+        if (!follow || team !== 1) return !follow;
+        return !liveTrackedEnemies().some((en) => { try { const p = blkPosOf(en.comp); return Math.hypot(p.x - x, p.y - y) < 10; } catch (e) { return false; } });
+    }
+    function beamBulletSpawn(cfg, kind) {
+        const bp = cfg.at ? { x: cfg.at.x, y: cfg.at.y } : blkBasePos(cfg);
+        if (bp.error) return { ok: false, error: bp.error };
+        const tn = cleanNum(cfg.team), team = tn === null ? 1 : tn;
+        if (team !== 1 && kind !== "Annihilator") return { ok: false, error: "NovaBeam and SiphonBeam only work on team player; use AnnihilatorBeam for other teams" };
+        if (BEAMS.filter((b) => b.at).length >= 10) return { ok: false, error: "10 beam sources are already out; clear: STOP under GHOST WEAPONS" };
+        const times = beamTimes(cfg.life);
+        const rep = beamSpawnImpl({ kind, at: { x: bp.x, y: bp.y }, team, damage: cfg.damage, charge: kind === "Nova" ? null : times.charge, fire: times.fire });
+        if (!rep.ok) return rep;
+        const b = BEAMS[BEAMS.length - 1], follow = cfg.follow === undefined || cfg.follow === null ? true : !!cfg.follow;
+        b.over = !!cfg.over;
+        try {
+            if (beamNeedsDummy(bp.x, bp.y, team, follow)) {
+                const dir = blkAim(bp.x, bp.y, team, follow, cleanNum(cfg.angle)), range = cleanNum(cfg.range);
+                const dist = Math.min(range !== null && range > 0 ? range : 8, 10);
+                beamDummy(b, bp.x + dir.x * dist, bp.y + dir.y * dist);
+                if (b.dummy) beamHookFinder();
+                rep.dummyTarget = !!b.dummy;
+            }
+        } catch (e) { rep.dummyError = String(e); }
+        if (times.charge !== null) rep.charge = times.charge;
+        if (times.fire !== null) rep.fire = times.fire;
+        rep.position = { x: Number(bp.x.toFixed(2)), y: Number(bp.y.toFixed(2)) };
+        return rep;
+    }
+    function cannonStrip(b) {
+        const keep = ["beamSprite", "beamGlowSprite"].map((n) => b.comp.field(n).value.handle);
+        for (const r of cannonParts(b.go, "UnityEngine.SpriteRenderer")) if (!keep.some((h) => h.equals(r.handle))) r.method("set_enabled").invoke(false);
+        for (const c of cannonParts(b.go, "UnityEngine.Collider2D")) c.method("set_enabled").invoke(false);
+        for (const rb of cannonParts(b.go, "UnityEngine.Rigidbody2D")) rb.method("set_simulated").invoke(false);
+        for (const n of ["tireSound", "motorSound"]) { try { b.comp.field(n).value.method("set_mute").invoke(true); } catch (e) {} }
+    }
+    function cannonFollow(b) {
+        const at = (t) => t.method("get_position").invoke();
+        const root = b.go.method("get_transform").invoke(), gun = b.comp.field("gun").value.method("get_transform").invoke();
+        const r = at(root);
+        if (!b.muzzle) b.muzzle = gun.method("InverseTransformPoint", 1).invoke(at(b.comp.field("beam").value));
+        const g = gun.method("TransformPoint", 1).invoke(b.muzzle);
+        const v = (o, n) => o.field(n).value;
+        const p = b.at ? null : at(npcPlayer().method("get_transform").invoke());
+        const to = b.at || { x: v(p, "x"), y: v(p, "y") };
+        root.method("set_position").invoke(makeFloatStruct(CoreImage.class("UnityEngine.Vector3"), {
+            x: to.x - (v(g, "x") - v(r, "x")), y: to.y - (v(g, "y") - v(r, "y")), z: v(r, "z")
+        }));
+        const state = String(b.comp.field("gws").value);
+        if (b.cooldown !== null && (state === "Idle" || state === "CoolingDown") && b.comp.field("gwv").value > b.cooldown) b.comp.field("gwv").value = b.cooldown;
+    }
+    function cannonEnd(b) {
+        try {
+            const state = String(b.comp.field("gws").value);
+            if (state === "Firing") b.comp.method("xt", 0).invoke();
+            else if (state === "Charging") b.comp.method("xu", 0).invoke();
+        } catch (e) {}
+        try { npcPurgeOtherLists(-1, b.comp); } catch (e) {}
+    }
+    function cannonSpawn(cfg) {
+        if (!SUBSYSTEM.enemy.ready || !fpa) return { ok: false, error: "enemy spawning unavailable" };
+        const found = resolveEnemyInputFlexible("Annihilator");
+        if (!found.match) return { ok: false, error: "Annihilator not found (" + found.reason + ")" };
+        const rr = resolveSpawnRarityArg(found.match, null);
+        const pos = npcPlayer().method("get_transform").invoke().method("get_position").invoke();
+        let go;
+        sandboxSpawnRequest = {
+            enemyObj: found.match, rarity: rr.arg, npc: true,
+            config: { enemyName: null, targetRarity: null, duplicateCount: 0, health: null, contactDamage: null, damageScale: null, forceBroken: false, team: null, targetsSameTeam: null }
+        };
+        try { go = fpa.invoke(found.match, makeVector2(pos.field("x").value, pos.field("y").value), rr.arg, rr.boostArg); }
+        finally { sandboxSpawnRequest = null; }
+        const comp = go && !go.handle.isNull() ? getComponentOf(go, EnemyTypeObject) : null;
+        if (!comp || comp.handle.isNull()) return { ok: false, error: "spawned; Enemy component not found" };
+        const opt = (v) => { const n = cleanNum(v); return n === null || n < 0 ? null : n; };
+        const b = { kind: "Annihilator", cannon: true, charge: cfg.charge === undefined ? null : cfg.charge, fire: cfg.fire === undefined ? null : cfg.fire, go, comp, at: cfg.at || null, team: cfg.at ? cfg.team : 1, scale: opt(cfg.damage), cooldown: cfg.at ? 0 : opt(cfg.cooldown), t0: Date.now(), ms: (opt(cfg.duration) || 0) * 1000, ready: false };
+        BEAMS.push(b);
+        try { npcSetTeam(comp, b.team); cannonStrip(b); cannonFollow(b); }
+        catch (e) { beamEnd(BEAMS.pop()); return { ok: false, error: "the cannon refused to start: " + (e.message || e) }; }
+        return { ok: true, weapon: "Annihilator", damage: b.scale === null ? "game default" : "x" + b.scale, cooldown: b.cooldown === null ? "game default" : b.cooldown, seconds: b.ms ? b.ms / 1000 : "until STOP" };
+    }
+    function beamEnd(b) {
+        if (b.cannon) cannonEnd(b);
+        const destroy = (go) => { try { findClassAnyAssembly("UnityEngine.Object").method("Destroy", 1).invoke(go); } catch (e) {} };
+        destroy(b.go);
+        if (b.dummy) { try { npcPurgeOtherLists(-1, b.dummy.comp); } catch (e) {} destroy(b.dummy.go); }
+    }
+    function beamFinder(b, donor) {
+        const klass = Main.class("TargetFinder");
+        let finder = b.mod.field("targetFinder").value;
+        if (finder.handle.isNull()) finder = b.go.method("AddComponent", 1).invoke(klass.type.object);
+        const from = donor ? donor.field("targetFinder").value : null;
+        if (from && !from.handle.isNull()) {
+            for (const n of ["team", "range", "rangeOffset", "targetsNeutrals", "targetsSameTeam", "forgetTargets", "targetRememberTime"]) finder.field(n).value = from.field(n).value;
+        } else {
+            blkTeams();
+            finder.field("team").value = TeamPlayer;
+            finder.field("range").value = makeVector2(12, 12);
+        }
+        finder.field("owner").value = npcPlayer();
+        finder.field("origin").value = b.go.method("get_transform").invoke();
+        b.mod.field("targetFinder").value = finder;
+        b.mod.method("evw", 0).invoke();
+    }
+    function beamCharge(mod) {
+        const q = pinObj(Main.class("qx").alloc());
+        q.method(".ctor").invoke();
+        mod.field("mgg").value = q;
+        q.method("exs").invoke(mod);
+    }
+    function beamArmHook() {
+        if (beamHook) return;
+        beamHook = Interceptor.attach(Main.class("Player").method("FixedUpdate").virtualAddress, { onLeave() {
+            for (const b of BEAMS) {
+                if (b.cannon) {
+                    try { cannonFollow(b); beamDummyKeep(b); beamAim(b); if (b.at && b.ready) { cannonTiming(b); beamWatchShot(b); } }
+                    catch (e) { if (!b.error) { b.error = "follow: " + (e.message || e); console.log("[ghost weapon] cannon follow: " + (e.stack || e)); } }
+                    continue;
+                }
+                if (!b.ready) continue;
+                let step = "evr";
+                try {
+                    if (b.at) { step = "pin"; beamPin(b); step = "evr"; }
+                    b.mod.method(step, 0).invoke();
+                    if (b.dummy) { step = "dummy"; beamDummyKeep(b); beamAim(b); }
+                    step = "exa"; b.mod.method(step, 0).invoke();
+                    if (b.at) { step = "shot"; beamWatchShot(b); }
+                }
+                catch (e) { if (!b.error) { b.error = step + ": " + (e.message || e); console.log("[ghost weapon] " + b.kind + " " + step + ": " + (e.stack || e)); } }
+            }
+        } });
+    }
+    function beamStopImpl() {
+        BEAM_QUEUE.length = 0;
+        const errors = BEAMS.filter((b) => b.error).map((b) => b.kind + ": " + b.error), n = BEAMS.length;
+        BEAMS.splice(0).forEach(beamEnd);
+        return { ok: true, stopped: n, errors };
+    }
+    function beamSpawnImpl(cfg) {
+        if (!npcRunReady()) return { ok: false, error: "active run required" };
+        const kind = cfg.kind, hull = npcHull();
+        if (!cfg.at) for (let i = BEAMS.length - 1; i >= 0; i--) if (BEAMS[i].kind === kind && !BEAMS[i].at) beamEnd(BEAMS.splice(i, 1)[0]);
+        const modules = hull.field("weaponModules").value, equipped = [];
+        for (let i = 0; i < modules.length; i++) if (!modules.get(i).handle.isNull()) equipped.push(modules.get(i));
+        beamArmHook();
+        if (kind === "Annihilator") return cannonSpawn(cfg);
+        const same = equipped.find((w) => w.class.name === kind), donor = same || equipped[0];
+        let prefab = null;
+        const all = blkAllOf(Main.class(kind));
+        for (let i = 0; i < all.length; i++) {
+            const w = all.get(i);
+            if (w.field("hull").value.handle.isNull()) { prefab = w; break; }
+        }
+        if (!prefab) return { ok: false, error: kind + " not loaded (equip or view once)" };
+        const source = prefab.method("get_gameObject").invoke(), wasOn = source.method("get_activeSelf").invoke();
+        let go;
+        source.method("SetActive").invoke(false);
+        try { go = blkInstantiate(source, 0, 0); } finally { source.method("SetActive").invoke(wasOn); }
+        const mod = go.method("GetComponent").overload("System.Type").invoke(Main.class(kind).type.object);
+        const slots = hull.field("moduleSlots").value, tf = go.method("get_transform").invoke();
+        tf.method("SetParent").overload("UnityEngine.Transform", "System.Boolean").invoke(slots.get(equipped.length % slots.length), false);
+        mod.field("hull").value = hull;
+        const rarity = mod.field("rarity"), gilded = Main.class("fq").field("Gilded").value;
+        rarity.value = same ? same.field("rarity").value : gilded;
+        if (donor) mod.field("item").value = donor.field("item").value;
+        const num = (v, d) => { const n = cleanNum(v); return n === null || n < 0 ? d : n; };
+        const base = BEAM_STATS[kind];
+        const stats = {
+            damage: num(cfg.damage, same ? same.field("damage").value : base.damage),
+            cooldown: num(cfg.charge === null || cfg.charge === undefined ? cfg.cooldown : cfg.charge, same ? same.field("cooldown").value : base.cooldown),
+            fireRateMultiplier: same ? same.field("fireRateMultiplier").value : 1,
+            bonusDamage: same ? same.field("bonusDamage").value : 0
+        };
+        const b = { kind, hull, mod, go, stats, at: cfg.at || null, t0: Date.now(), ms: num(cfg.duration, 0) * 1000, ready: false };
+        if (b.at) {
+            b.fire = cfg.fire === undefined ? null : cfg.fire;
+            b.charge = cfg.charge === undefined ? null : cfg.charge;
+        }
+        BEAMS.push(b);
+        try {
+            mod.field("baseRotation").value = 90;
+            go.method("SetActive").invoke(true);
+            mod.field("meg").value = false;
+            mod.field("mej").value = same ? same.field("mej").value : base.mej;
+            mod.field("mek").value = same ? same.field("mek").value : base.mek;
+            beamFinder(b, same || donor);
+            beamStrip(b);
+            if (kind === "Siphon") beamCharge(mod);
+        } catch (e) {
+            beamEnd(BEAMS.pop());
+            return { ok: false, error: "the weapon refused to start: " + (e.message || e) };
+        }
+        return { ok: true, weapon: kind, borrowedItem: !!donor, damage: stats.damage, cooldown: stats.cooldown, seconds: b.ms ? b.ms / 1000 : "until STOP" };
+    }
+    function beamOverrideShot(bullet, pos, vel, src) {
+        const kind = BLK.override.beam;
+        blkTeams();
+        if (!BLK.teamField) BLK.teamField = blkTeamFieldName();
+        let team = 1;
+        try { team = String(src.field(BLK.teamField).value) === String(TeamPlayer) ? 1 : 0; } catch (e) {}
+        if (team !== 1 && kind !== "Annihilator") return;
+        if (BEAM_QUEUE.length + BEAMS.filter((b) => b.over).length >= 3) return;
+        BEAM_QUEUE.push({ at: { x: pos.field("x").value, y: pos.field("y").value }, angle: Math.atan2(vel.field("y").value, vel.field("x").value) * 180 / Math.PI, follow: false, team, over: true });
+        bullet.field("damage").value = 0;
+        bullet.field("dissipateTime").value = 0.01;
+    }
+    function drainBeams() {
+        while (BEAM_QUEUE.length && BLK.override.beam) {
+            const rep = beamBulletSpawn(BEAM_QUEUE.shift(), BLK.override.beam);
+            if (!rep.ok) console.log("[beam override] " + rep.error);
+        }
+        for (let i = BEAMS.length - 1; i >= 0; i--) {
+            const b = BEAMS[i];
+            try {
+                const wait = Math.max(20, (b.stats ? b.stats.cooldown : b.charge || 0) + 10) * 1000;
+                if (!blkAlive(b.go) || (b.ms && Date.now() - b.t0 >= b.ms)) throw 0;
+                if (b.at && (b.doneAt ? Date.now() - b.doneAt > 400 : !b.fired && Date.now() - b.t0 > wait)) {
+                    console.log("[beam bullet] " + b.kind + (b.fired ? " fired" : " received no shot") + (b.error ? " (" + b.error + ")" : ""));
+                    throw 0;
+                }
+                if (b.at && !b.told && Date.now() - b.t0 > 1500) { b.told = true; beamReport(b); }
+                if (!b.ready && Date.now() - b.t0 > 200) {
+                    b.ready = true;
+                    if (b.cannon) {
+                        npcSetTeam(b.comp, b.team);
+                        cannonStrip(b);
+                        if (b.scale !== null) b.comp.field("damageScale").value = b.comp.field("damageScale").value * b.scale;
+                        continue;
+                    }
+                    for (const k in b.stats) b.mod.field(k).value = b.stats[k];
+                    if (b.kind === "Siphon") b.mod.field("mgg").value.method("ext").invoke();
+                    try { b.mod.method("evz", 1).invoke(npcPlayer().field("teamColor").value); } catch (e) {}
+                    beamStrip(b);
+                    if (b.at) b.go.method("get_transform").invoke().method("SetParent").overload("UnityEngine.Transform", "System.Boolean").invoke(NULL, true);
+                }
+            } catch (e) {
+                if (e !== 0) console.log("[ghost weapon] stopped: " + e);
+                BEAMS.splice(i, 1);
+                beamEnd(b);
+            }
+        }
+    }
+
     rpc.exports = {
         ...FILE_RPC,
         async identifyAt(x, y, viewW, viewH) {
@@ -19447,7 +23320,7 @@ void probeRestore (GumInvocationContext * ic)
                 const confirmed = setItemStatField(found.match, g, f, v);
                 if (isTextWrite && itemTextFieldName(f) === "itemName") {
                     itemRosterCache = null;
-                    console.log(`[item-text] renamed "${itemName}" -> "${confirmed}" (address it by the new name or id:... from now on)`);
+                    console.log(`[item-text] renamed "${itemName}" -> "${confirmed}" (reference by new name or id:)`);
                 }
                 if (VERBOSE) logItemStatOverride(() => `[item-stat] ${itemName}.${g}.${f} -> ${confirmed}`);
                 return { ok: true, itemName, group: g, field: isTextWrite ? itemTextFieldName(f) : f, value: confirmed };
@@ -19466,6 +23339,12 @@ void probeRestore (GumInvocationContext * ic)
                 contactDamage: cleanNum(cfg.contactDamage),
                 damageScale: cleanNum(cfg.damageScale),
                 forceBroken: !!cfg.forceBroken,
+                knockbackResistance: cleanNum(cfg.knockbackResistance),
+                bulletSpeed: cleanNum(cfg.bulletSpeed),
+                size: cleanNum(cfg.size),
+                targetRange: cleanNum(cfg.targetRange),
+                boosted: !!cfg.boosted,
+                extra: cleanStr(cfg.extra),
                 team: cleanNum(cfg.team),
                 targetsSameTeam: cfg.targetsSameTeam === null || cfg.targetsSameTeam === undefined ? null : !!cfg.targetsSameTeam
             });
@@ -19479,7 +23358,8 @@ void probeRestore (GumInvocationContext * ic)
             Object.assign(ENEMY_CONFIG, {
                 enemyName: null, targetRarity: null, duplicateCount: 0,
                 health: null, contactDamage: null, damageScale: null, forceBroken: false,
-                team: null, targetsSameTeam: null
+                team: null, targetsSameTeam: null,
+                knockbackResistance: null, bulletSpeed: null, size: null, targetRange: null, boosted: false, extra: null
             });
             targetEnemyObj = null; resolvedEnemyInputKey = null;
             return { ...ENEMY_CONFIG };
@@ -19569,7 +23449,7 @@ void probeRestore (GumInvocationContext * ic)
                     commands.push(`loot set ${path} tier=${t.tier} items=${items} rarity=${rarity} weight=${weight}` + (amount ? ` amount=${amount}` : "") + (chance ? ` chance=${chance}` : ""));
                 }
                 for (const c of commands) console.log(c);
-                if (commands.length === 0) console.log("[loot-cmd] nothing to export for " + path + (wantTier !== null ? " tier " + wantTier : "") + " (no entries)");
+                if (commands.length === 0) console.log("[loot-cmd] no entries to export for " + path + (wantTier !== null ? " tier " + wantTier : "") + " (no entries)");
                 return { ok: true, enemyPath: path, commands, emptyTiersSkipped: skipped };
             } catch (e) { return { ok: false, error: String(e) }; }
         },
@@ -19587,7 +23467,7 @@ void probeRestore (GumInvocationContext * ic)
             } catch (e) {
                 if (!isInRun()) {
                     return { ok: true, deferred: true, enemyPath: parsed.resolved.category + "/" + parsed.resolved.name, tier: parsed.tierIdx, entryCount: parsed.specs.length,
-                             note: "Validated and saved, but could not be applied yet (" + String(e) + "). It is applied automatically on the next Compendium interaction / run start." };
+                             note: "Validated and saved; apply deferred (" + String(e) + "). Applies on next Compendium interaction or run start." };
                 }
                 return { ok: false, error: String(e) };
             }
@@ -19597,7 +23477,7 @@ void probeRestore (GumInvocationContext * ic)
             cfg = cfg || {};
             const resolved = resolveEnemyByPath(cleanStr(cfg.enemyPath));
             if (!resolved.match) return { ok: false, error: `enemy "${cfg.enemyPath}" not found (${resolved.reason})`, matches: resolved.matches };
-            if (LOOT_APPLYING) return { ok: false, error: "a loot apply is in progress - press CLEAR again in a moment" };
+            if (LOOT_APPLYING) return { ok: false, error: "loot apply in progress; retry CLEAR" };
             const tn = cleanNum(cfg.tier);
             const wantTier = tn === null ? null : Math.trunc(tn);
             const prefix = `${resolved.category}/${resolved.name}|`;
@@ -19606,7 +23486,7 @@ void probeRestore (GumInvocationContext * ic)
             for (const k of LOOT_ORIGINALS.keys()) if (k.startsWith(prefix)) keys.add(k);
             const picked = [...keys].filter((k) => wantTier === null || Number(k.slice(prefix.length)) === wantTier);
             if (picked.length === 0) {
-                return { ok: false, error: `nothing to revert for ${prefix}${wantTier === null ? "*" : wantTier}: no loot edit was made on it in this session (a vanilla table can only be restored if it was captured before the first edit)`,
+                return { ok: false, error: `no revert data for ${prefix}${wantTier === null ? "*" : wantTier}: no loot edit this session (restore requires pre-edit capture)`,
                          currentTable: describeEnemyLootTable(resolved.match) };
             }
             LOOT_APPLYING = true;
@@ -19636,7 +23516,7 @@ void probeRestore (GumInvocationContext * ic)
             let live = null;
             try { live = describeEnemyLootTable(resolved.match); } catch (e) {}
             return { ok: restored.some((r) => r.ok), enemyPath: prefix.slice(0, -1), restored, liveTableNow: live,
-                     note: "Vanilla table restored. Entries the game already spawned keep their rolled drops; new kills use the original table." };
+                     note: "Vanilla table restored. Spawned entries keep rolled drops; new kills use original table." };
         },
         lootSyncStatus() {
             return { installed: LOOT_SYNC.installed, onLeaveHooks: LOOT_SYNC_ONLEAVE, report: LOOT_SYNC.installReport, savedEdits: LOOT_EDITS.size, checks: LOOT_SYNC.checks,
@@ -19676,6 +23556,13 @@ void probeRestore (GumInvocationContext * ic)
             out.enemyPath = resolved.category + "/" + resolved.name;
             return out;
         },
+        getEnemyPrefabFields(enemyPath) {
+            if (!SUBSYSTEM.enemy.ready) return { error: "enemy subsystem not initialized: " + SUBSYSTEM.enemy.error };
+            const resolved = resolveEnemyByPath(enemyPath);
+            if (!resolved.match) return { error: `enemy "${enemyPath}" not found (${resolved.reason})` };
+            try { const values = readFieldRows(enemyPrefabRows(resolved.match)); return { fields: Object.keys(values), values }; }
+            catch (e) { return { error: String(e) }; }
+        },
         setEnemySpawnField(enemyPath, fieldName, value) {
             if (!SUBSYSTEM.enemy.ready) return { ok: false, error: "enemy subsystem not initialized: " + SUBSYSTEM.enemy.error };
             const resolved = resolveEnemyByPath(enemyPath);
@@ -19688,7 +23575,7 @@ void probeRestore (GumInvocationContext * ic)
                 const confirmed = setEnemyObjectField(resolved.match, f, value);
                 if (f === "enemyName") {
                     enemyRosterCache = null;
-                    console.log(`[enemy-text] renamed "${oldName}" -> "${confirmed}" (address it by the new name or id:... from now on)`);
+                    console.log(`[enemy-text] renamed "${oldName}" -> "${confirmed}" (reference by new name or id:)`);
                 }
                 if (VERBOSE) logEnemyStatOverride(() => `[enemy-spawn] ${resolved.category}/${resolved.name}.${f} -> ${confirmed}`);
                 return { ok: true, enemyPath: resolved.category + "/" + resolved.name, field: f, value: confirmed };
@@ -19759,7 +23646,7 @@ void probeRestore (GumInvocationContext * ic)
             if (worldValue === undefined) return { ok: false, error: `unknown world "${w}" - expected one of: ${Object.keys(WORLD_NAME_TO_VALUE).join(", ")}` };
             try {
                 const arr = getWorldRoomsArray(worldValue);
-                if (!arr) return { ok: false, error: `no rooms loaded for world "${w}" yet` };
+                if (!arr) return { ok: false, error: `no rooms loaded for world "${w}"` };
                 const rooms = [];
                 for (let i = 0; i < arr.length; i++) {
                     const room = arr.get(i);
@@ -19777,6 +23664,17 @@ void probeRestore (GumInvocationContext * ic)
             try { return getWorldMapImpl(mode, pick, layers); }
             catch (e) { return { ok: false, error: String(e) }; }
         },
+        getWorldGrid(withDecor) {
+            try { return il2cppAttached(() => getWorldGridImpl(!!withDecor)); }
+            catch (e) { return { ok: false, error: String(e) }; }
+        },
+        setWorldAuto(on) {
+            try { return il2cppAttached(() => setWorldAutoImpl(on)); }
+            catch (e) { return { ok: false, error: String(e) }; }
+        },
+        getWorldAuto() { return worldAutoOn(); },
+        getWorldGridStamp() { const d = WORLD_AUTO.data; return d ? d.stamp : null; },
+        getMapDots(withEnemies) { return il2cppAttached(() => getMapDotsImpl(!!withEnemies)); },
         getWorldPlanStatus() {
             return { installed: WORLD_PLAN.installed, hook: WORLD_PLAN.hookDesc, error: WORLD_PLAN.hookError, calls: WORLD_PLAN.calls,
                 captured: WORLD_PLAN.history.map((h, n) => ({ idx: n, mode: wmModeName(h.mode), arg4: h.seedArg, ageSec: Math.round((Date.now() - h.t) / 1000) })) };
@@ -19786,8 +23684,37 @@ void probeRestore (GumInvocationContext * ic)
             try { return getWorldPlanDetailImpl(kind); }
             catch (e) { return { ok: false, error: String(e) }; }
         },
+        roomLayersStart(path, seed) {
+            try { return roomLayersStartImpl(path, seed); }
+            catch (e) { return { ok: false, error: String(e) }; }
+        },
+        roomLayersStatus() { return ROOM_PLAN.status; },
+        markRoomLayersApplied(path) {
+            try { return markRoomLayersAppliedImpl(path); }
+            catch (e) { return { ok: false, error: String(e) }; }
+        },
+        getRoomLayers(path) {
+            try { return getRoomLayersImpl(path); }
+            catch (e) { return { ok: false, error: String(e) }; }
+        },
+        getRoomData(path) {
+            try { return getRoomDataImpl(path); }
+            catch (e) { return { ok: false, error: String(e) }; }
+        },
+        setRoomPin(path, on) {
+            try { return setRoomPinImpl(path, !!on); }
+            catch (e) { return { ok: false, error: String(e) }; }
+        },
+        setRoomData(path, json) {
+            try {
+                const res = il2cppAttached(() => setRoomDataImpl(path, json));
+                if (res.ok) WG_LOG.edited.add(res.path);
+                return res;
+            }
+            catch (e) { return { ok: false, error: String(e) }; }
+        },
         applyRoomAscii(path, asciiText) {
-            try { return applyRoomAsciiImpl(path, asciiText); }
+            try { return il2cppAttached(() => applyRoomAsciiImpl(path, asciiText)); }
             catch (e) { return { ok: false, error: String(e) }; }
         },
         setRoomProperty(path, fieldName, value) {
@@ -19797,13 +23724,16 @@ void probeRestore (GumInvocationContext * ic)
             catch (e) { return { ok: false, error: String(e) }; }
         },
         setRoomDoor(path, which, x, y, height, side) {
-            try { return setRoomDoorImpl(path, which, cleanNum(x) ?? 0, cleanNum(y) ?? 0, cleanNum(height) ?? 1, side); }
+            try { return il2cppAttached(() => setRoomDoorImpl(path, which, cleanNum(x) ?? 0, cleanNum(y) ?? 0, cleanNum(height) ?? 1, side)); }
             catch (e) { return { ok: false, error: String(e) }; }
         },
         setSandbox(enabled) {
             if (!SUBSYSTEM.enemy.ready) return { ok: false, error: "enemy subsystem not initialized: " + SUBSYSTEM.enemy.error };
             SANDBOX_CONFIG.enabled = !!enabled;
+            let modeError;
+            try { il2cppAttached(applySandboxMode); } catch (e) { modeError = String(e); }
             return {
+                modeError,
                 ok: true,
                 enabled: SANDBOX_CONFIG.enabled,
                 enemyAiDisabled: SANDBOX_CONFIG.enemyAiDisabled,
@@ -19811,6 +23741,20 @@ void probeRestore (GumInvocationContext * ic)
                 trackedCount: liveTrackedEnemies().length
             };
         },
+        setSandboxMode(mode) {
+            for (const key in SANDBOX_MODE) if (mode && key in mode) SANDBOX_MODE[key] = !!mode[key];
+            const flySpeed = Number(mode && mode.flySpeed);
+            sandboxFlySpeed = flySpeed > 0 ? Math.min(flySpeed, 100) : 0;
+            try { il2cppAttached(applySandboxMode); } catch (e) { return { ok: false, error: String(e) }; }
+            return { ok: true, enabled: SANDBOX_CONFIG.enabled, mode: Object.assign({}, SANDBOX_MODE) };
+        },
+        getSandboxControls() { return il2cppAttached(sandboxControlsState); },
+        async sandboxBreak(x, y, viewW, viewH) {
+            try { return await runOnMainThread(() => sandboxBreakAt(Number(x), Number(y), Number(viewW), Number(viewH)), 5000); }
+            catch (e) { console.log("[break] failed: " + (e && e.stack || e)); return { ok: false, error: String(e) }; }
+        },
+        setFlyInput(direction) { sandboxFlyInput = Math.sign(direction) || 0; },
+        dragFreecam(dx, dy, pinch) { sandboxCameraDrag(dx, dy, pinch); },
         setAutoKillNatural(enabled) {
             if (!SUBSYSTEM.enemy.ready) return { ok: false, error: "enemy subsystem not initialized: " + SUBSYSTEM.enemy.error };
             SANDBOX_CONFIG.autoKillNatural = !!enabled;
@@ -19832,11 +23776,11 @@ void probeRestore (GumInvocationContext * ic)
                 }
                 if (!entry) return { ok: false, error: `no tracked enemy matching "${wanted}" - tracked: [${alive.map(e => e.name).join(", ") || "none"}]` };
             } else {
-                if (alive.length === 0) return { ok: false, error: "no tracked enemies yet - spawn one first" };
+                if (alive.length === 0) return { ok: false, error: "no tracked enemies (spawn required)" };
                 entry = alive[alive.length - 1];
             }
             if (!isLiveEnemyComponent(entry.comp, entry.name)) {
-                return { ok: false, error: `"${entry.name}" went stale between lookup and kill - try again` };
+                return { ok: false, error: `"${entry.name}" became invalid before kill; retry` };
             }
             const killed = killEnemyComponent(entry.comp);
             return { ok: killed, name: entry.name, trackedCount: liveTrackedEnemies().length };
@@ -20201,7 +24145,7 @@ void probeRestore (GumInvocationContext * ic)
                     }
                     if (!entry) return { ok: false, error: `no tracked enemy matching "${wanted}" - tracked: [${alive.map(e => e.name).join(", ") || "none"}]` };
                 } else {
-                    if (alive.length === 0) return { ok: false, error: "no tracked enemies yet - spawn one first (sandbox spawn, or wait for a natural spawn)" };
+                    if (alive.length === 0) return { ok: false, error: "no tracked enemies (sandbox or natural spawn required)" };
                     entry = alive[alive.length - 1];
                 }
                 if (NPC.active) npcRelease("re-possess", { kill: false });
@@ -20215,12 +24159,12 @@ void probeRestore (GumInvocationContext * ic)
             return runOnMainThread(() => { NPC.armed = false; return unpossessInternal(); }).catch((e) => ({ ok: false, error: String(e) }));
         },
         possessFire() {
-            if (!NPC.active || !npcValid(NPC.comp)) return { ok: false, error: "not possessing anything" };
+            if (!NPC.active || !npcValid(NPC.comp)) return { ok: false, error: "no active possession" };
             try {
                 NPC.comp.method("xa", 0).invoke();
                 return { ok: true };
             } catch (e) {
-                return { ok: false, error: "native attack method not mapped on this build (" + e + "). Ranged/hybrid puppets auto-fire through their own AI." };
+                return { ok: false, error: "native attack method not mapped on this build (" + e + "). Ranged/hybrid puppets auto-fire via AI." };
             }
         },
         possessStatus() {
@@ -20245,7 +24189,7 @@ void probeRestore (GumInvocationContext * ic)
                 npcResolve();
                 npcEnsurePlayerDamageHook();
                 npcEnsureFrameHook();
-                return { ok: true, armed: true, enemy: name, note: NPC.active ? "already active" : "enter (or stay in) a run - the puppet spawns ~1.5s after the run is ready", status: npcStatus() };
+                return { ok: true, armed: true, enemy: name, note: NPC.active ? "already active" : "active run required; puppet spawns ~1.5s after run ready", status: npcStatus() };
             }).catch((e) => ({ ok: false, error: String(e) }));
         },
         setNpcOptions(o) {
@@ -20289,6 +24233,8 @@ void probeRestore (GumInvocationContext * ic)
         getBulletDefaults(name) { return runOnMainThread(() => blkDefaultsImpl(name), 30000).catch((e) => ({ ok: false, error: String(e) })); },
         armBulletAim() { return runOnMainThread(() => ({ ok: blkArm() }), 30000).catch((e) => ({ ok: false, error: String(e) })); },
         spawnBlock(cfg) { return runOnMainThread(() => blkSpawnBlockImpl(cfg), 30000).catch((e) => ({ ok: false, error: String(e) })); },
+        spawnBeam(cfg) { return runOnMainThread(() => beamSpawnImpl(cfg || {}), 30000).catch((e) => ({ ok: false, error: String(e.message || e) })); },
+        stopBeams() { return runOnMainThread(() => beamStopImpl()).catch((e) => ({ ok: false, error: String(e) })); },
         spawnBullet(cfg) { return runOnMainThread(() => blkSpawnBulletImpl(cfg), 30000).catch((e) => ({ ok: false, error: String(e) })); },
         getGameVersion() {
             return runOnMainThread(() => {
@@ -20361,7 +24307,7 @@ void probeRestore (GumInvocationContext * ic)
             out.lootLayout = SELFTEST.lootLayout || "not resolved yet (runs on first loot edit)";
         try { out.enemySpriteFields = Object.assign({}, resolveEnemySpriteFields()); } catch (e) { out.enemySpriteFields = "failed: " + e; }
             try { out.compendiumGuard = resolveCompendiumGuardTargets().map((t) => `${t.role}=${t.name}(${t.argc})`); } catch (e) { out.compendiumGuard = "FAIL: " + e; }
-            out.readPixels = { ...READPIXELS_RESOLVED, note: READPIXELS_RESOLVED.how ? "resolved" : "resolves on first sprite preview/export" };
+            out.readPixels = { ...READPIXELS_RESOLVED, note: READPIXELS_RESOLVED.how ? "resolved" : "resolved on first sprite preview/export" };
             out.subsystems = SUBSYSTEM;
             return out;
         },
@@ -20606,7 +24552,7 @@ void probeRestore (GumInvocationContext * ic)
                 const singletonField = findSingletonField(cls);
                 if (!singletonField) return { error: `"${className}" has no recognized static singleton field` };
                 let inst; try { inst = cls.field(singletonField).value; } catch (e) { return { error: `"${className}" has no static "${singletonField}" field` }; }
-                if (!inst || inst.handle.isNull()) return { error: `${className}.${singletonField} is null right now` };
+                if (!inst || inst.handle.isNull()) return { error: `${className}.${singletonField} is null` };
                 let field; try { field = inst.field(fieldName); } catch (e) { return { error: `"${className}" has no field "${fieldName}"` }; }
                 const typeName = (field.type && field.type.name) || "";
                 if (!typeName.includes("Sprite")) return { error: `${className}.${fieldName} is type "${typeName}", not a Sprite` };
@@ -20627,7 +24573,7 @@ void probeRestore (GumInvocationContext * ic)
             try {
                 const start = Array.isArray(pathArr) ? pathArr.map((p) => String(p)) : [];
                 const words = String(query || "").toLowerCase().split(/\s+/).filter(Boolean);
-                if (words.length === 0) return { ok: false, error: "type something to search for" };
+                if (words.length === 0) return { ok: false, error: "search term required" };
                 const subseq = (w, hay) => { let i = 0; for (const ch of hay) if (ch === w[i] && ++i === w.length) return true; return false; };
                 const kindWords = words.filter((w) => w.indexOf("kind:") === 0).map((w) => w.slice(5)); const textWords = words.filter((w) => w.indexOf("kind:") !== 0);
                 const hit = (n) => { if (kindWords.length && !kindWords.some((k) => String(n.kind || "").toLowerCase() === k)) return false; if (!textWords.length) return true; const hay = [n.key, n.name, n.label].filter((x) => x !== null && x !== undefined).join(" ").toLowerCase(); return textWords.every((w) => hay.includes(w) || (w.length >= 3 && subseq(w, hay))); };
@@ -20650,17 +24596,55 @@ void probeRestore (GumInvocationContext * ic)
                 return { ok: false, error: String(err && err.message || err) };
             }
         },
+        gxRequest(pathArr, offset, limit, done) {
+            const path = (pathArr || []).map((p) => String(p));
+            gxRun(gxList(path, offset, limit), done, false);
+        },
+        gxInspectPath(path, done) { gxRun(gxInspect(String(path).split("/").slice(1).map(gxDec)), done, false); },
+        gxWritePath(path, text, done) { gxRun(gxWriteText(String(path).split("/").slice(1).map(gxDec), String(text)), done, false); },
+        gxIndexStart(done) {
+            if (GX.indexing || Date.now() - GX.indexAt < 300000) return false;
+            GX.indexing = true; GX.seen = 0;
+            gxRun(gxBuildIndex(), (r) => { GX.indexing = false; GX.indexAt = Date.now(); done(r); }, true);
+            return true;
+        },
+        gxIndexDump() { return [...GX.index]; },
+        gxIndexLoad(entries) { for (const [k, v] of entries || []) if (!GX.index.has(k)) GX.index.set(k, v); return GX.index.size; },
+        gxSearch(pathArr, query) {
+            const under = (pathArr || []).map((p) => String(p)).join("\u0001");
+            const words = String(query || "").toLowerCase().split(/\s+/).filter(Boolean);
+            const kinds = words.filter((w) => w.indexOf("kind:") === 0).map((w) => w.slice(5)), text = words.filter((w) => w.indexOf("kind:") !== 0);
+            const results = [];
+            let partial = false;
+            for (const [key, [leaf, kind]] of GX.index) {
+                if (under && key.indexOf(under + "\u0001") !== 0) continue;
+                if (kinds.length && kinds.indexOf(kind) < 0) continue;
+                const hay = key.toLowerCase();
+                if (!text.every((w) => hay.indexOf(w) >= 0)) continue;
+                if (results.length >= 80) { partial = true; break; }
+                const path = key.split("\u0001"), segs = path.map(gxEnc);
+                const target = path[0] === "Resources" ? segs.join("/") : "Game/" + segs.join("/");
+                results.push({ path, leaf: !!leaf, kind: kind || null, resolvesTo: leaf ? { category: "ui", target, className: segs[0] === "Resources" ? "Resources" : "Game", fieldName: segs.slice(segs[0] === "Resources" ? 1 : 0).join("/"), slot: "" } : null });
+            }
+            return { ok: true, results, partial, indexing: GX.indexing, size: GX.index.size };
+        },
         gameStamp() {
             const bits = [];
             for (const [name, f] of [["ver", () => Il2Cpp.application.version], ["id", () => Il2Cpp.application.identifier], ["unity", () => Il2Cpp.unityVersion], ["size", () => Il2Cpp.module.size], ["classes", () => Main.classes.length]]) {
                 try { bits.push(name + "=" + String(f())); } catch (e) { bits.push(name + "=?"); }
             }
-            bits.push("paths2");
+            bits.push("gx7");
             return bits.join("|");
         },
         spriteBrowse(pathArr) {
             try {
                 const path = Array.isArray(pathArr) ? pathArr.map((p) => String(p)) : [];
+                if (path.length && gxOwns(path)) {
+                    const walk = gxList(path, 0, 4000);
+                    let s = walk.next();
+                    while (!s.done) s = walk.next();
+                    return s.value;
+                }
                 const t = browseTranslate(path);
                 if (t.error) return { ok: false, error: t.error };
                 if (t.nodes) return { ok: true, level: "virtual", nodes: t.nodes };
@@ -20721,7 +24705,7 @@ void probeRestore (GumInvocationContext * ic)
                     const found = findItemObjectByInput(itemName);
                     if (!found.match) return { ok: false, error: `item "${itemName}" not found (${found.reason})` };
                     let resolvedItemName = itemName;
-                    try { resolvedItemName = cleanString(found.match.field("itemName").value.toString()); } catch (e) {}
+                    try { const id = cleanString(found.match.field("id").value.toString()); if (id) resolvedItemName = "id:" + id; } catch (e) {}
                     if (itemRest.length === 0) {
                         return {
                             ok: true, level: "item-asset-kind",
@@ -20783,7 +24767,7 @@ void probeRestore (GumInvocationContext * ic)
                     const found = findEnemyObjectByInput(enemyName);
                     if (!found.match) return { ok: false, error: `enemy "${enemyName}" not found (${found.reason})` };
                     let resolvedEnemyName = enemyName;
-                    try { resolvedEnemyName = cleanString(found.match.field("enemyName").value.toString()); } catch (e) {}
+                    try { const id = cleanString(found.match.field("id").value.toString()); if (id) resolvedEnemyName = "id:" + id; } catch (e) {}
                     if (enemyRest.length === 0) {
                         return {
                             ok: true, level: "enemy-asset-kind",
@@ -20809,7 +24793,7 @@ void probeRestore (GumInvocationContext * ic)
                         const built = getEnemyGameAssetTree(resolvedEnemyName);
                         if (built.error) return { ok: false, error: built.error };
                         const node = kindRest.length === 0 ? built.tree : findTreeNode(built.tree, kindRest);
-                        if (!node) return { ok: false, error: `part path "${kindRest.join("/")}" not found under ${resolvedEnemyName}'s model (BROWSE again to refresh if the rig changed)` };
+                        if (!node) return { ok: false, error: `part path "${kindRest.join("/")}" not found under ${resolvedEnemyName}'s model (BROWSE to refresh)` };
                         const nodes = [];
                         if (node.hasSprite) {
                             nodes.push({
@@ -20829,7 +24813,7 @@ void probeRestore (GumInvocationContext * ic)
                                 });
                             }
                         }
-                        if (nodes.length === 0) return { ok: false, error: `no sprite-bearing parts under ${resolvedEnemyName}${kindRest.length ? "/" + kindRest.join("/") : ""} - this enemy's rig may use meshes/line renderers here instead of sprites (e.g. Luxurge's legs)` };
+                        if (nodes.length === 0) return { ok: false, error: `no sprite-bearing parts under ${resolvedEnemyName}${kindRest.length ? "/" + kindRest.join("/") : ""} ; rig may use meshes/line renderers` };
                         return { ok: true, level: "enemy-game-asset", nodes };
                     }
                     return { ok: false, error: `unknown asset kind "${kind}" - expected CompendiumAsset or GameAsset` };
@@ -20838,7 +24822,7 @@ void probeRestore (GumInvocationContext * ic)
                     const structure = getSpriteClassStructure();
                     if (structure.error) return structure;
                     const structFields = structure.entries.filter((e) => e.className === root);
-                    if (structFields.length === 0) return { ok: false, error: `class "${root}" has no Sprite/Sprite[] fields (or wasn't found)` };
+                    if (structFields.length === 0) return { ok: false, error: `class "${root}" has no Sprite/Sprite[] fields (or not found)` };
                     const fields = structFields.map(hydrateSpriteFieldEntry);
                     const nodes = fields.map((f) => {
                         const notLoaded = !f.instanceLive ? "  (not loaded)" : "";
@@ -20856,7 +24840,7 @@ void probeRestore (GumInvocationContext * ic)
                 const [fieldName] = rest;
                 const slots = rpc.exports.getUiSpriteSlots(`${root}.${fieldName}`);
                 if (slots.error) return { ok: false, error: slots.error };
-                if (!slots.isArray) return { ok: false, error: `${root}.${fieldName} is not an array - this should have been a leaf already` };
+                if (!slots.isArray) return { ok: false, error: `${root}.${fieldName} is not an array ; expected leaf` };
                 const nodes = slots.slots.map((s) => ({
                     key: String(s.index), label: `[${s.index}]` + (s.hasSprite ? "  [set]" : "  [empty]"), leaf: true,
                     resolvesTo: { category: "ui", target: `${root}.${fieldName}[${s.index}]`, className: root, fieldName: fieldName, index: s.index, slot: "" }
@@ -20919,7 +24903,7 @@ void probeRestore (GumInvocationContext * ic)
                 let enemyName = wanted;
                 try { enemyName = cleanString(found.match.field("enemyName").value.toString()); } catch (e) {}
                 const holder = getEnemySprite(found.match, s);
-                if (!holder.setSprite) return { ok: false, error: `${enemyName}.${s} is loaded from a Resources path in this game version (no Sprite field to overwrite) - read-only` };
+                if (!holder.setSprite) return { ok: false, error: `${enemyName}.${s} is loaded from a Resources path in this game version (no Sprite field); read-only` };
                 const { sprite, width, height } = await importIconOntoSprite(holder.sprite, png);
                 holder.setSprite(sprite);
                 console.log(`[sprite] imported ${width}x${height} onto ${enemyName}.${s}`);
@@ -21129,7 +25113,7 @@ void probeRestore (GumInvocationContext * ic)
                     rarityModelOverridesLength: overrides ? overrides.length : 0,
                     raritySpriteMapComponents: components,
                     note: components.length === 0
-                        ? "no Hull/WeaponModule/TechModuleModel/Bullet/Effect/MountedEffect component found anywhere in this item's model - if the atlas shows multiple rarities for this item, the mechanism is something else again"
+                        ? "no Hull/WeaponModule/TechModuleModel/Bullet/Effect/MountedEffect component found anywhere in this item's model; multiple atlas rarities indicate an unhandled mechanism"
                         : undefined
                 };
             } catch (err) {
@@ -21191,7 +25175,7 @@ void probeRestore (GumInvocationContext * ic)
                             const s = resolvedMat.sprites.get(resolvedMat.spriteIndex);
                             if (s && !s.handle.isNull()) materialSprite = s;
                         } else {
-                            console.log(`[itempart] material lookup failed for ${wanted}/${parsedPath.rarity}/${parsedPath.segments.join("/")}: ${resolvedMat.error} - showing LIVE sprite geometry instead`);
+                            console.log(`[itempart] material lookup failed for ${wanted}/${parsedPath.rarity}/${parsedPath.segments.join("/")}: ${resolvedMat.error} ; live sprite geometry shown`);
                         }
                     }
                     if (materialSprite) {
@@ -21514,12 +25498,12 @@ void probeRestore (GumInvocationContext * ic)
                 try { libil2cpp = Process.getModuleByName("libil2cpp.so"); }
                 catch (e) { return { error: `libil2cpp.so not found: ${e}` }; }
                 const resolveExport = libil2cpp.findExportByName("il2cpp_resolve_icall");
-                if (!resolveExport) return { error: "il2cpp_resolve_icall not exported by libil2cpp.so - unexpected, it's normally part of the embedding API" };
+                if (!resolveExport) return { error: "il2cpp_resolve_icall not exported by libil2cpp.so (expected embedding API export)" };
                 const resolveIcallFn = new NativeFunction(resolveExport, "pointer", ["pointer"]);
                 const namePtr = Memory.allocUtf8String(sig);
                 const fnPtr = resolveIcallFn(namePtr);
                 if (fnPtr.isNull()) {
-                    return { ok: true, signature: sig, found: false, note: "resolver returned null - not registered under this exact string (check param type spelling/order/namespace against Unity's icall convention)" };
+                    return { ok: true, signature: sig, found: false, note: "resolver returned null: string not registered (verify parameter types, order, namespace)" };
                 }
                 let owningModule = null;
                 try { owningModule = Process.findModuleByAddress(fnPtr); } catch (e) {}
@@ -21688,9 +25672,9 @@ void probeRestore (GumInvocationContext * ic)
     rpc.exports.browse = rpc.exports.spriteBrowse; rpc.exports.browsePage = rpc.exports.spriteBrowsePage; rpc.exports.browseReal = rpc.exports.spriteBrowseReal; rpc.exports.browseSearch = rpc.exports.spriteSearch;
     rpc.exports.traceStart = function (spec) {
         spec = spec || {};
-        if (TRACE.active) return { ok: false, error: "a trace is already running - log stop first" };
+        if (TRACE.active) return { ok: false, error: "trace already running (command: log stop)" };
         const targets = String(spec.target || "").split(",").map((s) => s.trim()).filter(Boolean);
-        if (targets.length === 0) return { ok: false, error: "target=<Class[,Class2,Outer.Nested,Glob*]> is required (target=* hooks everything: needs force=1)" };
+        if (targets.length === 0) return { ok: false, error: "target=<Class[,Class2,Outer.Nested,Glob*]> is required (target=* hooks all methods; force=1 required)" };
         const opts = {
             args: !!spec.args, noisy: !!spec.noisy, max: spec.max === undefined || spec.max === null ? 100000 : Number(spec.max),
             cap: spec.cap ? Number(spec.cap) : 4000, force: !!spec.force,
@@ -21698,7 +25682,7 @@ void probeRestore (GumInvocationContext * ic)
             skip: spec.skip ? new RegExp(String(spec.skip), "i") : null
         };
         const wantAll = targets.some((t) => t === "*");
-        if (wantAll && !opts.force) return { ok: false, error: "target=* hooks every method in the game image and will freeze the game - add force=1 if you really want that (or narrow it: target=World*,InventoryManager)" };
+        if (wantAll && !opts.force) return { ok: false, error: "target=* hooks all methods and freezes the game; force=1 required (alternative: target=World*,InventoryManager)" };
         const classes = [], seen = new Set();
         try {
             for (const t of targets) {
@@ -21750,7 +25734,7 @@ void probeRestore (GumInvocationContext * ic)
                         if (at < 0) return;
                         if (at < st.length - 1) {
                             const lost = st.slice(at + 1).map((f) => f.full);
-                            traceEmit(`${Date.now() - TRACE.t0} T${tid} !! unwound ${lost.length} frame(s) without returning (exception?): ${lost.join(" <- ")}`);
+                            traceEmit(`${Date.now() - TRACE.t0} T${tid} !! unwound ${lost.length} frame(s) without return (possible exception): ${lost.join(" <- ")}`);
                         }
                         st.length = at;
                         traceEmit(`${Date.now() - TRACE.t0} T${tid} ${"  ".repeat(Math.min(st.length, 40))}< ${full}`);
@@ -21933,7 +25917,7 @@ void probeRestore (GumInvocationContext * ic)
                         const comps = GO.methods.find((m) => m.name === "GetComponents" && m.parameterCount === 1 && !m.isGeneric);
                         const list = comps.bind(hits[0][0].method("get_gameObject").invoke()).invoke(findClass("UnityEngine.MonoBehaviour").type.object);
                         const names = []; for (let i = 0; i < list.length; i++) names.push(list.get(i).class.name);
-                        glog("[dump] scripts on the first match: " + names.join(", "));
+                        glog("[dump] scripts on first match: " + names.join(", "));
                     } catch (e) { glog("[dump] scripts lookup failed: " + e); }
                 }
             };
