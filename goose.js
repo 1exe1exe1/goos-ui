@@ -5045,7 +5045,7 @@ Java.perform(function () {
             assetEditPage.addView(aeEdit, margins(params(-1, -2), 0, 0, 0, 6));
 
             const aeSafe = section("CLONES AND SAVE", "Clones are written into your save");
-            const aeNote = label("Test offline so cloud save does not upload clones. The first clone backs up your save automatically. Restore puts that backup back, forgets all clones and closes the game.", 10, C.muted);
+            const aeNote = label("check that google play sync is disabled, you do not want corrupted saves on the cloud.", 10, C.muted);
             aeNote.setSingleLine(false);
             aeSafe.addView(aeNote, margins(params(-1, -2), 0, 0, 0, 4));
             const aeListRow = row(aeSafe);
