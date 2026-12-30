@@ -5045,7 +5045,7 @@ Java.perform(function () {
             assetEditPage.addView(aeEdit, margins(params(-1, -2), 0, 0, 0, 6));
 
             const aeSafe = section("CLONES AND SAVE", "Clones are written into your save");
-            const aeNote = label("check that google play sync is disabled, you do not want corrupted saves on the cloud.", 10, C.muted);
+            const aeNote = label("Test offline so cloud save does not upload clones. The first clone backs up your save automatically. Restore puts that backup back, forgets all clones and closes the game.", 10, C.muted);
             aeNote.setSingleLine(false);
             aeSafe.addView(aeNote, margins(params(-1, -2), 0, 0, 0, 4));
             const aeListRow = row(aeSafe);
@@ -17550,13 +17550,17 @@ int px_tri (const double * P, int w, int h, const u32 * tex, int tw, int th, int
     let RenderTextureClass = null, GraphicsClass = null;
     let renderTextureCtor = null, graphicsBlit4 = null, setActiveMethod = null, texture2DCtor4Format = null;
     let readPixelsInternalFn = null;
-    const READPIXELS_INTERNAL_OFFSET = 0x5d4e3c;
-    const READPIXELS_SIG = "ff 03 04 d1 fd 7b 0a a9 fc 6f 0b a9 fa 67 0c a9 f8 5f 0d a9 f6 57 0e a9 f4 4f 0f a9 5c d0 3b d5 f3 03 00 aa e9 00 06 2a 88 17 40 f9 e8 4f 00 f9 49 11 f8 37 68 02 40 f9 e0 03 13 aa f4 03 07 2a";
+    const READPIXELS_BY_ARCH = {
+        arm64: { offset: 0x5d4e3c, thumb: 0, sig: "ff 03 04 d1 fd 7b 0a a9 fc 6f 0b a9 fa 67 0c a9 f8 5f 0d a9 f6 57 0e a9 f4 4f 0f a9 5c d0 3b d5 f3 03 00 aa e9 00 06 2a 88 17 40 f9 e8 4f 00 f9 49 11 f8 37 68 02 40 f9 e0 03 13 aa f4 03 07 2a" },
+        arm: { offset: 0x2d24f4, thumb: 1, sig: "2d e9 f0 4f 9b b0 dd e9 26 68 04 46 58 ea 06 00 4b d4 20 68 0f 46 99 46 15 46 d0 f8 84 10 20 46 88 47 b0 42 41 dd 20 68 d0 f8 88 10 20 46 88 47 40 45 3a dd" }
+    };
     const READPIXELS_RESOLVED = { how: null, offset: null, hits: null, error: null };
     function resolveReadPixelsInternal(libunity) {
-        const sigBytes = READPIXELS_SIG.split(" ").map((h) => parseInt(h, 16));
+        const target = READPIXELS_BY_ARCH[Process.arch];
+        if (!target) throw new Error("no ReadPixels signature for CPU " + Process.arch);
+        const sigBytes = target.sig.split(" ").map((h) => parseInt(h, 16));
         const unlock = (r) => { if (r && r.protection[0] !== "r") Memory.protect(r.base, r.size, "r-x"); };
-        const hint = libunity.base.add(READPIXELS_INTERNAL_OFFSET);
+        const hint = libunity.base.add(target.offset);
         let protection = "unmapped", atHint;
         try {
             const range = Process.findRangeByAddress(hint);
@@ -17564,28 +17568,26 @@ int px_tri (const double * P, int w, int h, const u32 * tex, int tw, int th, int
             unlock(range);
             const got = new Uint8Array(hint.readByteArray(sigBytes.length));
             if (sigBytes.every((b, i) => got[i] === b)) {
-                READPIXELS_RESOLVED.how = "literal-verified"; READPIXELS_RESOLVED.offset = "0x" + READPIXELS_INTERNAL_OFFSET.toString(16); READPIXELS_RESOLVED.hits = 1;
-                return hint;
+                READPIXELS_RESOLVED.how = "literal-verified"; READPIXELS_RESOLVED.offset = "0x" + target.offset.toString(16); READPIXELS_RESOLVED.hits = 1;
+                return hint.add(target.thumb);
             }
             atHint = hex8(hint, 8);
         } catch (e) { atHint = String(e.message || e); }
-        console.log(`[sprite] ReadPixels hint 0x${READPIXELS_INTERNAL_OFFSET.toString(16)} verification failed; libunity scan fallback. Update READPIXELS_INTERNAL_OFFSET from scan result.`);
+        console.log(`[sprite] ReadPixels hint 0x${target.offset.toString(16)} verification failed; libunity scan fallback. Update READPIXELS_BY_ARCH from scan result.`);
         const scanT0 = Date.now();
         const hits = [];
         let scanErr = null;
         try {
-            for (const r of libunity.enumerateRanges("--x")) { try { unlock(r); for (const h of Memory.scanSync(r.base, r.size, READPIXELS_SIG)) hits.push(h.address); } catch (e) { scanErr = String(e); } }
+            for (const r of libunity.enumerateRanges("--x")) { try { unlock(r); for (const h of Memory.scanSync(r.base, r.size, target.sig)) hits.push(h.address); } catch (e) { scanErr = String(e); } }
         } catch (e) { scanErr = String(e); }
         READPIXELS_RESOLVED.hits = hits.length;
         if (hits.length === 1) {
             READPIXELS_RESOLVED.how = "prologue-scan";
             READPIXELS_RESOLVED.offset = "0x" + hits[0].sub(libunity.base).toString(16);
-            console.log(`[sprite] ReadPixels internal found by prologue scan at libunity+${READPIXELS_RESOLVED.offset} in ${Date.now() - scanT0} ms (previous hint: 0x${READPIXELS_INTERNAL_OFFSET.toString(16)}) ; update READPIXELS_INTERNAL_OFFSET`);
-            return hits[0];
+            console.log(`[sprite] ReadPixels internal found by prologue scan at libunity+${READPIXELS_RESOLVED.offset} in ${Date.now() - scanT0} ms (previous hint: 0x${target.offset.toString(16)}) ; update READPIXELS_BY_ARCH`);
+            return hits[0].add(target.thumb);
         }
-        let build = "unreadable";
-        try { build = hex8(libunity.base.add(0x308 + 16), 8); } catch (e) {}
-        throw new Error(`ReadPixels not found in libunity.so: ${hits.length} matches, build-id ${build} (known ${FMOD_BUILD}), hint: ${protection}: ${atHint}${scanErr ? ", scan error: " + scanErr : ""}`);
+        throw new Error(`ReadPixels not found in libunity.so (${Process.arch}): ${hits.length} matches, hint: ${protection}: ${atHint}${scanErr ? ", scan error: " + scanErr : ""}`);
     }
     function resolveClassWithMember(qualifiedName, hasMember) {
         const tried = [];
@@ -17633,7 +17635,7 @@ int px_tri (const double * P, int w, int h, const u32 * tex, int tw, int th, int
             setActiveMethod.invoke(tempRT);
             destTex = Texture2DClass.alloc();
             texture2DCtor4Format.bind(destTex).invoke(dw, dh, TextureFormatRGBA32, false);
-            const nativeThis = destTex.handle.add(0x10).readPointer();
+            const nativeThis = destTex.handle.add(Process.pointerSize * 2).readPointer();
             readPixelsInternalFn(nativeThis, 0, 0, 0, dw, dh, 0, 0, 0, 0);
         } catch (e) { throw new Error(`[stage:nativeReadback] ${e}`); } finally {
             try { setActiveMethod.invoke(null); } catch (e) {}
